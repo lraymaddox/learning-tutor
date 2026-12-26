@@ -12,6 +12,7 @@ import anthropic
 import httpx
 
 from . import db, mock
+from .media import MAX_IMAGE_BYTES
 
 TEXT_PROVIDERS = ["anthropic", "openai", "google", "openrouter", "demo"]
 VOICE_PROVIDERS = ["elevenlabs", "openai", "google", "demo"]
@@ -79,6 +80,26 @@ async def _post(provider, url, headers, body, tries=3):
             import asyncio
             await asyncio.sleep(2 ** attempt * 2)
     raise last
+
+
+async def generate_illustration(concept):
+    key = await key_for("openai")
+    payload = {
+        "model": "gpt-image-1", "size": "1024x1024", "quality": "low", "output_format": "jpeg",
+        "prompt": ("Draw a simple conceptual illustration for a lesson. Do not include text, numbers, "
+                   "labels or reproductions of published figures. Concept: " + concept),
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=20)) as client:
+            response = await client.post("https://api.openai.com/v1/images/generations",
+                                         headers={"Authorization": f"Bearer {key}"}, json=payload)
+        response.raise_for_status()
+        encoded = response.json()["data"][0]["b64_json"]
+        if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+            raise ValueError("Invalid image size")
+        return base64.b64decode(encoded, validate=True)
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
+        raise ProviderError("OpenAI could not generate an illustration.") from exc
 
 
 async def complete(comp, task, system, prompt, ctx=None):

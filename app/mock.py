@@ -30,7 +30,7 @@ def text(task, ctx):
         return json.dumps({"objectives": ["Recall how the paper opens", "Recall the paper's middle argument",
                                           "Recall how the paper closes"],
                            "sections": [{"title": f"Part {i + 1}", "goal": f"Walk through part {i + 1} of the paper",
-                                         "key_points": []} for i in range(3)]})
+                                         "key_points": []} for i in range(ctx.get("n_sections", 3))]})
     if task == "script":
         n, i, target = ctx["n_sections"], ctx["index"], ctx["target_words"]
         chunk = sents[len(sents) * i // n: len(sents) * (i + 1) // n] or sents
@@ -44,6 +44,13 @@ def text(task, ctx):
             since += len(s.split())
             total += len(s.split())
             out.append({"text": s, "cue": cue})
+        figures = ctx.get("source_images", [])
+        if i < len(figures):
+            out[0]["image"] = {"source": figures[i]["id"]}
+        if ctx.get("generate_images"):
+            later = next((s for s in out[1:] if s["cue"]), None)
+            if later:
+                later["image"] = {"concept": "A learner studying a research paper and connecting its ideas."}
         return json.dumps({"sentences": out})
     if task == "board":
         cues = []

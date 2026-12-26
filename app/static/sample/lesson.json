@@ -1,0 +1,575 @@
+{
+  "title": "How a rain garden slows runoff",
+  "options": {
+    "board": "white"
+  },
+  "plan": {
+    "objectives": [
+      "Distinguish temporary storage from infiltration."
+    ]
+  },
+  "quiz": [],
+  "flags": [],
+  "sections": [
+    {
+      "title": "Follow the water",
+      "sentences": [
+        {
+          "text": "When rain lands on pavement, it runs downhill instead of soaking in.",
+          "cue": "diagram"
+        },
+        {
+          "text": "The figure from the source shows how a shallow rain garden catches and briefly holds that runoff.",
+          "cue": "diagram"
+        },
+        {
+          "text": "From there, some water seeps into spaces in the soil, a process called infiltration.",
+          "cue": "diagram"
+        },
+        {
+          "text": "Think of a sponge taking in water: that is an analogy, not a picture of actual soil.",
+          "cue": "diagram"
+        },
+        {
+          "text": "Storage slows runoff down, and infiltration means less water continues over the surface.",
+          "cue": "diagram"
+        }
+      ],
+      "cues": [
+        {
+          "sentence": 0,
+          "word": 0,
+          "t": 0.0,
+          "elements": [
+            {
+              "t": "text",
+              "x": 68,
+              "y": 89,
+              "text": "Where does the rain go?",
+              "size": 30,
+              "color": "ink"
+            },
+            {
+              "t": "path",
+              "d": "M70 143 L260 143 L350 250 Q400 295 470 295 L590 295 L700 149 L740 149",
+              "w": 6
+            },
+            {
+              "t": "arrow",
+              "x1": 178,
+              "y1": 116,
+              "x2": 303,
+              "y2": 168,
+              "w": 5,
+              "color": "cool"
+            }
+          ],
+          "dur": 2.1
+        },
+        {
+          "sentence": 1,
+          "word": 12,
+          "t": 4.345,
+          "elements": [
+            {
+              "t": "line",
+              "x1": 336,
+              "y1": 235,
+              "x2": 628,
+              "y2": 235,
+              "w": 5,
+              "color": "cool"
+            },
+            {
+              "t": "text",
+              "x": 398,
+              "y": 221,
+              "text": "Stored water",
+              "size": 30,
+              "color": "cool"
+            }
+          ],
+          "dur": 1.4
+        },
+        {
+          "sentence": 2,
+          "word": 29,
+          "t": 9.735,
+          "elements": [
+            {
+              "t": "arrow",
+              "x1": 410,
+              "y1": 313,
+              "x2": 410,
+              "y2": 365,
+              "w": 5,
+              "color": "cool"
+            },
+            {
+              "t": "arrow",
+              "x1": 477,
+              "y1": 313,
+              "x2": 477,
+              "y2": 365,
+              "w": 5,
+              "color": "cool"
+            },
+            {
+              "t": "arrow",
+              "x1": 544,
+              "y1": 313,
+              "x2": 544,
+              "y2": 365,
+              "w": 5,
+              "color": "cool"
+            },
+            {
+              "t": "text",
+              "x": 397,
+              "y": 408,
+              "text": "Infiltration",
+              "size": 30,
+              "color": "cool"
+            }
+          ],
+          "dur": 2.8
+        },
+        {
+          "sentence": 3,
+          "word": 43,
+          "t": 15.425,
+          "elements": [
+            {
+              "t": "rect",
+              "x": 72,
+              "y": 294,
+              "w": 270,
+              "h": 91,
+              "color": "hi"
+            },
+            {
+              "t": "text",
+              "x": 94,
+              "y": 349,
+              "text": "Sponge analogy",
+              "size": 30,
+              "color": "hi"
+            }
+          ],
+          "dur": 1.4
+        },
+        {
+          "sentence": 4,
+          "word": 60,
+          "t": 21.695,
+          "elements": [
+            {
+              "t": "line",
+              "x1": 67,
+              "y1": 435,
+              "x2": 726,
+              "y2": 435,
+              "w": 5,
+              "color": "ink"
+            },
+            {
+              "t": "text",
+              "x": 73,
+              "y": 477,
+              "text": "Store first. Then some water soaks in.",
+              "size": 30,
+              "color": "ink"
+            }
+          ],
+          "dur": 1.4
+        }
+      ],
+      "images": [
+        {
+          "kind": "source",
+          "page": 1,
+          "t": 4.345,
+          "file": "rain-garden.png",
+          "alt": "Cross-section with water running into a shallow basin and down into the soil."
+        },
+        {
+          "kind": "generated",
+          "t": 15.425,
+          "file": "sponge.svg",
+          "alt": "Illustration of water droplets falling onto a porous yellow sponge."
+        }
+      ],
+      "audio": {
+        "file": "narration.mp3",
+        "duration": 27.435,
+        "words": [
+          {
+            "w": "When",
+            "s": 0.0,
+            "e": 0.3
+          },
+          {
+            "w": "rain",
+            "s": 0.3,
+            "e": 0.601
+          },
+          {
+            "w": "lands",
+            "s": 0.601,
+            "e": 0.961
+          },
+          {
+            "w": "on",
+            "s": 0.961,
+            "e": 1.141
+          },
+          {
+            "w": "pavement,",
+            "s": 1.141,
+            "e": 1.742
+          },
+          {
+            "w": "it",
+            "s": 1.742,
+            "e": 1.922
+          },
+          {
+            "w": "runs",
+            "s": 1.922,
+            "e": 2.223
+          },
+          {
+            "w": "downhill",
+            "s": 2.223,
+            "e": 2.763
+          },
+          {
+            "w": "instead",
+            "s": 2.763,
+            "e": 3.244
+          },
+          {
+            "w": "of",
+            "s": 3.244,
+            "e": 3.424
+          },
+          {
+            "w": "soaking",
+            "s": 3.424,
+            "e": 3.905
+          },
+          {
+            "w": "in.",
+            "s": 3.905,
+            "e": 4.145
+          },
+          {
+            "w": "The",
+            "s": 4.345,
+            "e": 4.557
+          },
+          {
+            "w": "figure",
+            "s": 4.557,
+            "e": 4.928
+          },
+          {
+            "w": "from",
+            "s": 4.928,
+            "e": 5.192
+          },
+          {
+            "w": "the",
+            "s": 5.192,
+            "e": 5.404
+          },
+          {
+            "w": "source",
+            "s": 5.404,
+            "e": 5.775
+          },
+          {
+            "w": "shows",
+            "s": 5.775,
+            "e": 6.093
+          },
+          {
+            "w": "how",
+            "s": 6.093,
+            "e": 6.304
+          },
+          {
+            "w": "a",
+            "s": 6.304,
+            "e": 6.41
+          },
+          {
+            "w": "shallow",
+            "s": 6.41,
+            "e": 6.834
+          },
+          {
+            "w": "rain",
+            "s": 6.834,
+            "e": 7.099
+          },
+          {
+            "w": "garden",
+            "s": 7.099,
+            "e": 7.47
+          },
+          {
+            "w": "catches",
+            "s": 7.47,
+            "e": 7.893
+          },
+          {
+            "w": "and",
+            "s": 7.893,
+            "e": 8.105
+          },
+          {
+            "w": "briefly",
+            "s": 8.105,
+            "e": 8.529
+          },
+          {
+            "w": "holds",
+            "s": 8.529,
+            "e": 8.847
+          },
+          {
+            "w": "that",
+            "s": 8.847,
+            "e": 9.111
+          },
+          {
+            "w": "runoff.",
+            "s": 9.111,
+            "e": 9.535
+          },
+          {
+            "w": "From",
+            "s": 9.735,
+            "e": 10.058
+          },
+          {
+            "w": "there,",
+            "s": 10.058,
+            "e": 10.51
+          },
+          {
+            "w": "some",
+            "s": 10.51,
+            "e": 10.833
+          },
+          {
+            "w": "water",
+            "s": 10.833,
+            "e": 11.221
+          },
+          {
+            "w": "seeps",
+            "s": 11.221,
+            "e": 11.608
+          },
+          {
+            "w": "into",
+            "s": 11.608,
+            "e": 11.931
+          },
+          {
+            "w": "spaces",
+            "s": 11.931,
+            "e": 12.383
+          },
+          {
+            "w": "in",
+            "s": 12.383,
+            "e": 12.577
+          },
+          {
+            "w": "the",
+            "s": 12.577,
+            "e": 12.835
+          },
+          {
+            "w": "soil,",
+            "s": 12.835,
+            "e": 13.223
+          },
+          {
+            "w": "a",
+            "s": 13.223,
+            "e": 13.352
+          },
+          {
+            "w": "process",
+            "s": 13.352,
+            "e": 13.869
+          },
+          {
+            "w": "called",
+            "s": 13.869,
+            "e": 14.321
+          },
+          {
+            "w": "infiltration.",
+            "s": 14.321,
+            "e": 15.225
+          },
+          {
+            "w": "Think",
+            "s": 15.425,
+            "e": 15.853
+          },
+          {
+            "w": "of",
+            "s": 15.853,
+            "e": 16.068
+          },
+          {
+            "w": "a",
+            "s": 16.068,
+            "e": 16.211
+          },
+          {
+            "w": "sponge",
+            "s": 16.211,
+            "e": 16.71
+          },
+          {
+            "w": "taking",
+            "s": 16.71,
+            "e": 17.21
+          },
+          {
+            "w": "in",
+            "s": 17.21,
+            "e": 17.425
+          },
+          {
+            "w": "water:",
+            "s": 17.425,
+            "e": 17.924
+          },
+          {
+            "w": "that",
+            "s": 17.924,
+            "e": 18.281
+          },
+          {
+            "w": "is",
+            "s": 18.281,
+            "e": 18.496
+          },
+          {
+            "w": "an",
+            "s": 18.496,
+            "e": 18.71
+          },
+          {
+            "w": "analogy,",
+            "s": 18.71,
+            "e": 19.353
+          },
+          {
+            "w": "not",
+            "s": 19.353,
+            "e": 19.638
+          },
+          {
+            "w": "a",
+            "s": 19.638,
+            "e": 19.781
+          },
+          {
+            "w": "picture",
+            "s": 19.781,
+            "e": 20.352
+          },
+          {
+            "w": "of",
+            "s": 20.352,
+            "e": 20.567
+          },
+          {
+            "w": "actual",
+            "s": 20.567,
+            "e": 21.067
+          },
+          {
+            "w": "soil.",
+            "s": 21.067,
+            "e": 21.495
+          },
+          {
+            "w": "Storage",
+            "s": 21.695,
+            "e": 22.193
+          },
+          {
+            "w": "slows",
+            "s": 22.193,
+            "e": 22.566
+          },
+          {
+            "w": "runoff",
+            "s": 22.566,
+            "e": 23.002
+          },
+          {
+            "w": "down,",
+            "s": 23.002,
+            "e": 23.376
+          },
+          {
+            "w": "and",
+            "s": 23.376,
+            "e": 23.625
+          },
+          {
+            "w": "infiltration",
+            "s": 23.625,
+            "e": 24.434
+          },
+          {
+            "w": "means",
+            "s": 24.434,
+            "e": 24.807
+          },
+          {
+            "w": "less",
+            "s": 24.807,
+            "e": 25.119
+          },
+          {
+            "w": "water",
+            "s": 25.119,
+            "e": 25.492
+          },
+          {
+            "w": "continues",
+            "s": 25.492,
+            "e": 26.115
+          },
+          {
+            "w": "over",
+            "s": 26.115,
+            "e": 26.426
+          },
+          {
+            "w": "the",
+            "s": 26.426,
+            "e": 26.675
+          },
+          {
+            "w": "surface.",
+            "s": 26.675,
+            "e": 27.235
+          }
+        ]
+      }
+    }
+  ]
+}

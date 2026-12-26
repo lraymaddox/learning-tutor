@@ -14,7 +14,7 @@ import os
 import re
 from pathlib import Path
 
-from . import board, db, evals, providers
+from . import board, db, evals, media, providers
 from .core import TEACH_ITEMS, Agent, feedback_block, norm, parse_json  # noqa: F401
 
 REDO_ROUNDS = 2
@@ -50,7 +50,7 @@ class LessonPlanner(Agent):
             f"Return JSON {{\"objectives\": [3-5 strings, each starting with a verb], \"sections\": [exactly {n} of "
             "{\"title\": str, \"goal\": str, \"key_points\": [str]}]}. Order the sections so every concept is "
             "introduced before it is used. Every objective must be taught by at least one section.\n\n"
-            "Paper digest:\n" + json.dumps(digest, ensure_ascii=False) + feedback_block(problems)), {"paper": ""})
+            "Paper digest:\n" + json.dumps(digest, ensure_ascii=False) + feedback_block(problems)), {"n_sections": n})
         return p
 
     @staticmethod
@@ -111,6 +111,21 @@ class Narrator(Agent):
         plan = state["plan"]
         sec = plan["sections"][index]
         prev = state["sections"][index].get("sentences") if problems else None
+        figures = [{k: a[k] for k in ("id", "page", "context")} for a in state.get("source_images", [])]
+        image_guide = ""
+        if figures:
+            image_guide += (
+                "- For at most one relevant board cue, add an image object {\"source\": figure ID, \"alt\": string}. "
+                "Use only the listed IDs. Describe the figure conservatively, using the source context. "
+                "These are supporting figures, not a substitute for the board.\n"
+                f"Available figures and nearby page text: {json.dumps(figures, ensure_ascii=False)}\n"
+            )
+        if opts.get("generate_images"):
+            image_guide += (
+                "- For at most one other board cue, add an image object {\"concept\": string, \"alt\": string}. "
+                "Describe a short, standalone conceptual illustration without quotations, labels or source text. "
+                "Do not use a generated illustration as an explanation of a specific source figure.\n"
+            )
         return await self.ask("script", (
             f"Write the narration for section {index + 1} of {len(plan['sections'])}: \"{sec['title']}\".\n"
             f"Goal: {sec['goal']}\nKey points: {json.dumps(sec.get('key_points', []), ensure_ascii=False)}\n"
@@ -126,9 +141,11 @@ class Narrator(Agent):
             "The board is cleared at the start of each section and fills up, so plan 6-14 cues that fit one board.\n"
             "- Every fact, number and equation must come from the paper. If you simplify or use an analogy, say so "
             "out loud (for example \"roughly speaking\" or \"as an analogy\").\n\n"
+            + image_guide
             + (f"Your previous script:\n{json.dumps(prev, ensure_ascii=False)}\n\n" if prev else "")
             + "<paper>\n" + paper + "\n</paper>" + feedback_block(problems)),
-            {"paper": paper, "index": index, "n_sections": len(plan["sections"]), "target_words": target})
+            {"paper": paper, "index": index, "n_sections": len(plan["sections"]), "target_words": target,
+             "source_images": figures, "generate_images": opts.get("generate_images", False)})
 
     @staticmethod
     def script_problems(script, target, paper):
@@ -293,9 +310,42 @@ class Orchestrator:
             for name, ok, evidence in board.sync_checks(sec):
                 if not ok:
                     self.flag(state, "sync", f"{name}: {evidence}", i)
+        if state.get("source_images") or opts.get("generate_images"):
+            await self._illustrate(state, opts.get("generate_images", False))
         await self.save(state)
         await evals.write_report(self.id, state, opts, paper)
         await self.save(state, "Ready", status="ready")
+
+    async def _illustrate(self, state, allow_generated):
+        assets = {item["id"]: item for item in state.get("source_images", [])}
+        sections = state["sections"]
+        attempted = sum("image_generation" in section for section in sections)
+        folder = DATA / "images" / str(self.id)
+        for i, section in enumerate(sections):
+            source, requested = media.select_images(section, assets, allow_generated)
+            if source and not (folder / source["file"]).is_file():
+                source = None
+            if requested and attempted < media.MAX_GENERATED and "image_generation" not in section:
+                # A restart cannot tell whether OpenAI received a request that did not finish.
+                section["image_generation"] = None
+                attempted += 1
+                await self.save(state, "Preparing lesson illustrations")
+                try:
+                    normalized = media.normalize_image(await providers.generate_illustration(requested["concept"]))
+                    if normalized:
+                        section["image_generation"] = {
+                            "kind": "generated", "file": media.store_image(folder, normalized),
+                            "t": requested["t"], "alt": requested["alt"],
+                        }
+                except (providers.ProviderError, OSError):
+                    pass
+                await self.save(state)
+            generated = section.get("image_generation")
+            if "image_generation" in section and not generated:
+                self.flag(state, "media", "The requested AI illustration could not be generated.", i)
+            section["images"] = sorted((a for a in (source, generated) if a), key=lambda item: item["t"])
+        if allow_generated and attempted == 0:
+            self.flag(state, "media", "No suitable cue was found for an AI illustration.")
 
     async def _write_scripts(self, state, opts, paper, target):
         """Narrator redo loop: structural checks and the faithfulness judge per section, then the teaching judge."""
@@ -418,3 +468,10 @@ def start(lesson_id):
     if key in RUNNING and not RUNNING[key].done():
         return
     RUNNING[key] = asyncio.create_task(Orchestrator(lesson_id).run())
+
+
+async def stop(lesson_id):
+    task = RUNNING.pop(str(lesson_id), None)
+    if task and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

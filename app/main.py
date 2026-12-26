@@ -10,8 +10,9 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
-from . import agents, db, evals, providers
+from . import agents, db, evals, media, providers
 
 STATIC = Path(__file__).parent / "static"
 
@@ -33,13 +34,14 @@ def extract_pdf(data):
     from pypdf import PdfReader
     try:
         reader = PdfReader(io.BytesIO(data))
-        text = "\n\n".join((p.extract_text() or "") for p in reader.pages)
+        page_text = [p.extract_text() or "" for p in reader.pages]
     except Exception as e:
         raise HTTPException(400, f"Could not read that PDF: {e}")
-    text = text.replace("\x00", "")
+    page_text = [text.replace("\x00", "") for text in page_text]
+    text = "\n\n".join(page_text)
     if len(text.split()) < 200:
         raise HTTPException(400, "That PDF has almost no extractable text (it may be scanned images).")
-    return text
+    return text, reader, page_text
 
 
 async def fetch_pdf(url):
@@ -61,7 +63,8 @@ async def fetch_pdf(url):
 
 @app.post("/api/lessons")
 async def create_lesson(file: UploadFile | None = File(None), url: str = Form(""), audience: str = Form("undergrad"),
-                        length: str = Form("standard"), board_style: str = Form("chalk"), review: bool = Form(True)):
+                        length: str = Form("standard"), board_style: str = Form("chalk"), review: bool = Form(True),
+                        generate_images: bool = Form(False)):
     if audience not in agents.AUDIENCES or length not in agents.LENGTHS:
         raise HTTPException(400, "Unknown audience or length.")
     if file is not None and file.filename:
@@ -75,11 +78,15 @@ async def create_lesson(file: UploadFile | None = File(None), url: str = Form(""
             await providers.key_for((await providers.component(comp))["provider"])
     except providers.ProviderError as e:
         raise HTTPException(400, str(e))
-    text = extract_pdf(data)
+    text, reader, page_text = await run_in_threadpool(extract_pdf, data)
     lesson_id = uuid.uuid4()
-    opts = {"audience": audience, "length": length, "board": board_style, "review": review}
-    await db.q("INSERT INTO lessons(id,title,options,paper_text) VALUES(%s,%s,%s,%s)", lesson_id,
-               (file.filename if file is not None and file.filename else url)[:200], db.Jsonb(opts), text)
+    opts = {"audience": audience, "length": length, "board": board_style, "review": review,
+            "generate_images": generate_images}
+    folder = agents.DATA / "images" / str(lesson_id)
+    assets = await run_in_threadpool(media.extract_source_images, reader, page_text, folder)
+    await db.q("INSERT INTO lessons(id,title,options,paper_text,state) VALUES(%s,%s,%s,%s,%s)", lesson_id,
+               (file.filename if file is not None and file.filename else url)[:200], db.Jsonb(opts), text,
+               db.Jsonb({"source_images": assets}))
     agents.start(lesson_id)
     return {"id": str(lesson_id)}
 
@@ -107,7 +114,8 @@ async def get_lesson(lesson_id: str):
     out = {k: row[k] for k in ("id", "title", "status", "step", "error", "options", "created_at")}
     out.update(plan=st.get("plan"), digest=st.get("digest"), flags=st.get("flags", []), quiz=st.get("quiz", []))
     if row["status"] == "ready":
-        out["sections"] = [{"title": s["title"], "sentences": s["sentences"], "cues": s["cues"],
+        out["sections"] = [{"title": s["title"], "sentences": [{k: sn[k] for k in ("text", "cue")} for sn in s["sentences"]],
+                            "cues": s["cues"], "images": s.get("images", []),
                             "audio": {k: s["audio"][k] for k in ("file", "duration", "words", "estimated")}}
                            for s in st["sections"]]
     return out
@@ -147,12 +155,14 @@ async def retry(lesson_id: str):
 @app.delete("/api/lessons/{lesson_id}")
 async def delete_lesson(lesson_id: str):
     row = await _lesson(lesson_id)
+    await agents.stop(row["id"])
     await db.q("DELETE FROM lessons WHERE id=%s", row["id"])
-    folder = agents.DATA / "audio" / str(row["id"])
-    if folder.is_dir():
-        for f in folder.iterdir():
-            f.unlink()
-        folder.rmdir()
+    for kind in ("audio", "images"):
+        folder = agents.DATA / kind / str(row["id"])
+        if folder.is_dir():
+            for f in folder.iterdir():
+                f.unlink()
+            folder.rmdir()
     return {"ok": True}
 
 
@@ -165,6 +175,18 @@ async def audio(lesson_id: str, name: str):
     if not path.is_file():
         raise HTTPException(404, "Audio file is missing.")
     return FileResponse(path, media_type="audio/wav" if name.endswith("wav") else "audio/mpeg")
+
+
+@app.get("/api/lessons/{lesson_id}/images/{name}")
+async def lesson_image(lesson_id: str, name: str):
+    row = await _lesson(lesson_id)
+    if row["status"] != "ready" or not media.IMAGE_FILE.fullmatch(name):
+        raise HTTPException(404)
+    path = agents.DATA / "images" / str(row["id"]) / name
+    if not path.is_file():
+        raise HTTPException(404)
+    mime = "image/png" if name.endswith(".png") else "image/jpeg"
+    return FileResponse(path, media_type=mime, headers={"X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/api/lessons/{lesson_id}/report")
