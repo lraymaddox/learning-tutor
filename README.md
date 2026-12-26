@@ -12,6 +12,9 @@ docker compose up --build
 
 Open http://localhost:8080.
 
+Choose **Open sample lesson** for an audible whiteboard walkthrough with an
+original source PDF figure and an AI-generated illustration. It needs no keys.
+
 1. **Models**: paste API keys, press Save, then choose a provider and model for
    each component (model lists load from the provider once its key is saved).
    Or press **Use the demo provider for everything** to try the app with no
@@ -23,9 +26,14 @@ Open http://localhost:8080.
 3. Open the lesson to play it. **Eval report** (left panel) shows the four
    gates and per-component usage.
 
+Embedded PDF images can appear next to the board with their source page.
+Turn on **Generate illustrations with OpenAI** for a lesson to request up to
+three additional images. This uses the OpenAI key on the server and may incur
+charges. If generation is unavailable, the narration and board still play.
+
 Keys can also be set in a `.env` file next to `docker-compose.yml` (see
 `.env.example`). Data lives in two Docker volumes: `lesson-db` (Postgres) and
-`lesson-data` (audio).
+`lesson-data` (audio and images).
 
 ## How it is built
 
@@ -33,8 +41,8 @@ Keys can also be set in a `.env` file next to `docker-compose.yml` (see
 |---|---|
 | `app/agents.py` | Orchestrator and the three specialists (lesson planner, narrator, board artist) |
 | `app/evals.py` | Judge and tutor agents, the eval report, offline eval CLI |
-| `app/board.py` | Board geometry, cue timeline and the deterministic sync checks |
-| `app/providers.py` | Text and voice providers: Anthropic, OpenAI, Google, OpenRouter, ElevenLabs |
+| `app/board.py`, `app/media.py` | Board timing and checks, PDF image extraction and illustration selection |
+| `app/providers.py` | Text, voice, and optional OpenAI image generation |
 | `app/mock.py` | The no-key demo provider |
 | `app/main.py` | HTTP API |
 | `app/static/` | Browser player, plan review, report, model settings |

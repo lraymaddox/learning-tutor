@@ -1,9 +1,11 @@
 """Orchestrator behavior with a scripted model: redo on a failed gate, flag what
 still fails, publish anyway, and never repeat finished steps on resume."""
 import asyncio
+import io
 import json
 
 import pytest
+from PIL import Image
 
 from app import agents, core, db, evals, mock, providers
 
@@ -135,3 +137,29 @@ def test_review_option_pauses_before_any_script_is_written(world):
     fake.row["state"]["plan_approved"] = True
     run(fake)
     assert fake.row["status"] == "ready"
+
+
+def test_requested_images_are_capped_and_failures_do_not_block_or_repeat(world, monkeypatch):
+    fake, _, _ = world
+    fake.row["options"].update(length="standard", generate_images=True)
+    requests = []
+    encoded = io.BytesIO()
+    Image.new("RGB", (180, 180)).save(encoded, "PNG")
+
+    async def generate(concept):
+        section = fake.row["state"]["sections"][len(requests)]
+        assert section["image_generation"] is None
+        requests.append(concept)
+        if len(requests) == 2:
+            raise providers.ProviderError("Unavailable")
+        return encoded.getvalue()
+
+    monkeypatch.setattr(providers, "generate_illustration", generate)
+    state = run(fake)
+    assert fake.row["status"] == "ready"
+    assert len(requests) == 3
+    assert [bool(s["images"]) for s in state["sections"]] == [True, False, True, False, False]
+    assert any(f["gate"] == "media" and f["section"] == 1 for f in state["flags"])
+    assert state["sections"][0]["images"][0]["t"] in {c["t"] for c in state["sections"][0]["cues"]}
+    assert run(fake)["sections"][0]["images"] == state["sections"][0]["images"]
+    assert len(requests) == 3
