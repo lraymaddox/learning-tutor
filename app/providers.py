@@ -3,12 +3,16 @@
 Every component (reader, planner, narrator, board, quiz, tutor, judge, voice)
 is configured independently on the Models page.
 """
+import asyncio
 import base64
 import io
 import json
 import os
+import subprocess
+import tempfile
 import time
 from contextvars import ContextVar
+from pathlib import Path
 
 import anthropic
 import httpx
@@ -181,7 +185,6 @@ async def _post(provider, url, headers, body, tries=3):
                 if r.status_code not in (408, 409, 429) and r.status_code < 500:
                     return _check(r, provider)
                 last = ProviderError(f"{provider} returned {r.status_code}: {r.text[:400]}")
-            import asyncio
             await asyncio.sleep(2 ** attempt * 2)
     raise last
 
@@ -306,6 +309,26 @@ def _mp3_seconds(data):
     return MP3(io.BytesIO(data)).info.length
 
 
+def _join_mp3(parts):
+    # Each chunk has its own duration header; remux so the player can seek through all chunks.
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            names = [f"chunk-{i}.mp3" for i in range(len(parts))]
+            for name, audio in zip(names, parts):
+                (folder / name).write_bytes(audio)
+            (folder / "inputs.txt").write_text("".join(f"file {name}\n" for name in names))
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-v", "error", "-f", "concat", "-safe", "1",
+                 "-protocol_whitelist", "file", "-i", "inputs.txt",
+                 "-map", "0:a:0", "-c:a", "copy", "joined.mp3"],
+                cwd=folder, check=True, timeout=30, stderr=subprocess.DEVNULL,
+            )
+            return (folder / "joined.mp3").read_bytes()
+    except (OSError, subprocess.SubprocessError):
+        raise ProviderError("Could not join OpenRouter narration. Check that FFmpeg is installed and retry.") from None
+
+
 def _chunks(sentences, limit):
     out, cur = [], ""
     for s in sentences:
@@ -391,7 +414,10 @@ async def speak(sentences):
         words += [{"w": w["w"], "s": round(w["s"] + offset, 3), "e": round(w["e"] + offset, 3)} for w in ws]
         parts.append(audio)
         offset += dur
-    data = mock.join_wav(parts) if mime == "audio/wav" else b"".join(parts)
+    if provider == "openrouter-connected" and len(parts) > 1:
+        data = await asyncio.to_thread(_join_mp3, parts)
+    else:
+        data = mock.join_wav(parts) if mime == "audio/wav" else b"".join(parts)
     usage = {"component": "voice", "task": "speak", "provider": provider, "model": voice,
              "chars": sum(len(s) for s in sentences), "seconds": round(time.monotonic() - t0, 2)}
     return data, mime, round(offset, 3), words, estimated, usage

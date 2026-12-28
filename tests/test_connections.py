@@ -265,7 +265,8 @@ def test_openrouter_speech_uses_published_voice_and_preserves_long_text(local, t
         assert len(chunks) == 2 and all(len(chunk) <= 5000 for chunk in chunks)
         assert " ".join(chunks) == sentence
         assert [word["w"] for word in words] == sentence.split()
-        assert data == audio * 2 and mime == "audio/mpeg" and duration > 0 and estimated
+        assert mime == "audio/mpeg" and duration > 0 and estimated
+        assert providers._mp3_seconds(data) == pytest.approx(duration, abs=0.15)
         assert words[-1]["e"] == pytest.approx(duration, abs=0.002)
         denied = True
         with pytest.raises(providers.ProviderError, match="check OpenRouter credits"):

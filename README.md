@@ -113,6 +113,8 @@ with a second provider on each component.
 
 ## Tests
 
+Install FFmpeg for the OpenRouter narration test. The Docker image includes it.
+
 ```bash
 pip install -r requirements.txt && python -m pytest tests -q
 ```
