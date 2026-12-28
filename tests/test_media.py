@@ -68,7 +68,7 @@ def test_ready_lesson_without_image_metadata_still_loads(monkeypatch):
         return row if key == lesson_id else None
 
     monkeypatch.setattr(db, "one", one)
-    result = TestClient(main.app).get(f"/api/lessons/{lesson_id}")
+    result = TestClient(main.app, base_url="http://127.0.0.1:8080").get(f"/api/lessons/{lesson_id}")
     assert result.status_code == 200
     section, = result.json()["sections"]
     assert section["audio"]["file"] == "0.wav" and section["images"] == []
@@ -90,7 +90,7 @@ def test_asset_is_served_only_under_its_lesson_and_removed_on_deletion(monkeypat
     monkeypatch.setattr(agents, "DATA", tmp_path)
     monkeypatch.setattr(db, "one", one)
     monkeypatch.setattr(db, "q", delete)
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url="http://127.0.0.1:8080")
     url = f"/api/lessons/{lesson_id}/images/{name}"
     response = client.get(url)
     assert response.content == image and response.headers["content-type"] == "image/png"

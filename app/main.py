@@ -6,13 +6,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agents, db, evals, media, providers
+from . import agents, connection_api, db, evals, media, providers
 
 STATIC = Path(__file__).parent / "static"
 
@@ -28,6 +29,19 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Paper to Lesson", lifespan=lifespan)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+app.include_router(connection_api.router)
+
+
+@app.middleware("http")
+async def reject_cross_origin_mutations(request: Request, call_next):
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("origin")
+        local_origin = f"{request.url.scheme}://{request.headers.get('host')}"
+        if (origin is not None and origin != local_origin
+                or request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}):
+            return JSONResponse({"detail": "Open Learning Tutor locally to make changes."}, status_code=403)
+    return await call_next(request)
 
 
 def extract_pdf(data):
@@ -74,8 +88,7 @@ async def create_lesson(file: UploadFile | None = File(None), url: str = Form(""
     else:
         raise HTTPException(400, "Upload a PDF or paste a link.")
     try:
-        for comp in providers.COMPONENTS:
-            await providers.key_for((await providers.component(comp))["provider"])
+        routing = await providers.snapshot()
     except providers.ProviderError as e:
         raise HTTPException(400, str(e))
     text, reader, page_text = await run_in_threadpool(extract_pdf, data)
@@ -86,7 +99,7 @@ async def create_lesson(file: UploadFile | None = File(None), url: str = Form(""
     assets = await run_in_threadpool(media.extract_source_images, reader, page_text, folder)
     await db.q("INSERT INTO lessons(id,title,options,paper_text,state) VALUES(%s,%s,%s,%s,%s)", lesson_id,
                (file.filename if file is not None and file.filename else url)[:200], db.Jsonb(opts), text,
-               db.Jsonb({"source_images": assets}))
+               db.Jsonb({"source_images": assets, "routing": routing}))
     agents.start(lesson_id)
     return {"id": str(lesson_id)}
 
@@ -143,11 +156,18 @@ async def approve_plan(lesson_id: str, plan: PlanIn):
 
 
 @app.post("/api/lessons/{lesson_id}/retry")
-async def retry(lesson_id: str):
+async def retry(lesson_id: str, use_current_models: bool = False):
     row = await _lesson(lesson_id)
     if row["status"] != "failed":
         raise HTTPException(409, "Only a failed lesson can be retried.")
-    await db.save_lesson(lesson_id, status="queued", error=None)
+    updates = {}
+    if use_current_models:
+        try:
+            row["state"]["routing"] = await providers.snapshot()
+        except providers.ProviderError as exc:
+            raise HTTPException(400, str(exc)) from None
+        updates["state"] = row["state"]
+    await db.save_lesson(lesson_id, status="queued", error=None, **updates)
     agents.start(row["id"])
     return {"ok": True}
 
@@ -197,9 +217,10 @@ async def report(lesson_id: str):
               "checks": [c for c in checks if c["gate"] == g]} for g, t in evals.GATES.items()]
     per = {}
     for u in row["usage"]:
-        p = per.setdefault(u["component"], {"component": providers.COMPONENTS[u["component"]], "provider": u["provider"],
-                                            "model": u["model"], "calls": 0, "in_tokens": 0, "out_tokens": 0,
-                                            "chars": 0, "seconds": 0.0, "cost_usd": None})
+        p = per.setdefault((u["component"], u["provider"], u["model"]),
+                           {"component": providers.COMPONENTS[u["component"]], "provider": u["provider"],
+                            "model": u["model"], "calls": 0, "in_tokens": 0, "out_tokens": 0,
+                            "chars": 0, "seconds": 0.0, "cost_usd": None})
         p["calls"] += 1
         for k in ("in_tokens", "out_tokens", "chars", "seconds"):
             p[k] += u.get(k, 0)
@@ -267,14 +288,16 @@ async def delete_key(provider: str):
 
 @app.get("/api/models/{provider}")
 async def models(provider: str, kind: str = "text"):
-    if provider not in providers.TEXT_PROVIDERS + providers.VOICE_PROVIDERS:
+    if (kind == "text" and provider not in providers.TEXT_PROVIDERS
+            or kind == "voice" and provider not in providers.VOICE_PROVIDERS
+            or kind not in {"voice", "text"}):
         raise HTTPException(404)
     try:
         return await providers.list_models(provider, kind)
     except providers.ProviderError as e:
         raise HTTPException(400, str(e))
-    except (httpx.HTTPError, Exception) as e:
-        raise HTTPException(502, f"Could not list models for {provider}: {e}")
+    except Exception:
+        raise HTTPException(502, f"Could not list models for {provider}.") from None
 
 
 @app.get("/")
