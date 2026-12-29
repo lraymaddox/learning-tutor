@@ -3,19 +3,25 @@
 Every component (reader, planner, narrator, board, quiz, tutor, judge, voice)
 is configured independently on the Models page.
 """
+import asyncio
 import base64
 import io
+import json
 import os
+import subprocess
+import tempfile
 import time
+from contextvars import ContextVar
+from pathlib import Path
 
 import anthropic
 import httpx
 
-from . import db, mock
+from . import connections, db, mock
 from .media import MAX_IMAGE_BYTES
 
-TEXT_PROVIDERS = ["anthropic", "openai", "google", "openrouter", "demo"]
-VOICE_PROVIDERS = ["elevenlabs", "openai", "google", "demo"]
+TEXT_PROVIDERS = ["anthropic", "openai", "chatgpt", "google", "openrouter", "openrouter-connected", "grok", "demo"]
+VOICE_PROVIDERS = ["elevenlabs", "openai", "google", "openrouter-connected", "demo"]
 COMPONENTS = {
     "reader": "Paper reader",
     "planner": "Lesson planner",
@@ -31,19 +37,34 @@ ENV = {
     "openai": "OPENAI_API_KEY",
     "google": "GOOGLE_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
+    "grok": "XAI_API_KEY",
     "elevenlabs": "ELEVENLABS_API_KEY",
 }
 OPENAI_VOICES = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"]
 TIMEOUT = httpx.Timeout(600, connect=20)
+OPENROUTER = "https://openrouter.ai/api/v1"
+GROK = "https://api.grok.com/v1"
+OPENROUTER_SPEECH = "elevenlabs/eleven-v3"
+CONNECTED_ERRORS = {
+    "chatgpt": ("ChatGPT plan", "Reconnect in Models", "check ChatGPT usage or credits"),
+    "openrouter-connected": ("Connected OpenRouter", "Reconnect in Models", "check OpenRouter credits"),
+    "grok": ("Grok API", "Check the Grok API key in Models", "check Grok developer billing"),
+}
+lesson_routing = ContextVar("lesson_routing", default=None)
 
 
 class ProviderError(Exception):
     pass
 
 
-async def key_for(provider):
+async def key_for(provider, account=None):
     if provider == "demo":
         return "demo"
+    if provider in connections.PROVIDERS:
+        try:
+            return await connections.credential(provider, account)
+        except connections.ConnectionError as exc:
+            raise ProviderError(str(exc)) from None
     k = os.environ.get(ENV[provider]) or (await db.get_setting("keys", {})).get(provider)
     if not k:
         raise ProviderError(f"No API key saved for {provider}. Add one on the Models page.")
@@ -51,12 +72,42 @@ async def key_for(provider):
 
 
 async def component(name):
-    cfg = (await db.get_setting("components", {})).get(name) or {}
+    routing = lesson_routing.get()
+    if routing is not None and name in routing:
+        return routing[name]
+    cfg = _component(await db.get_setting("components", {}), name)
+    if routing is not None and cfg["provider"] in connections.PROVIDERS:
+        raise ProviderError("This lesson has no saved account selection. Retry with current model settings to use a connected account.")
+    return cfg
+
+
+def _component(settings, name):
+    cfg = settings.get(name) or {}
     if not cfg.get("provider"):
         raise ProviderError(f"No provider chosen for '{COMPONENTS[name]}'. Set it on the Models page.")
     if cfg["provider"] != "demo" and not cfg.get("model"):
         raise ProviderError(f"No model chosen for '{COMPONENTS[name]}'. Set it on the Models page.")
     return cfg
+
+
+async def snapshot():
+    settings = await db.get_setting("components", {})
+    routing = {}
+    accounts = {}
+    for name in COMPONENTS:
+        cfg = _component(settings, name)
+        provider = cfg["provider"]
+        if provider not in accounts:
+            try:
+                account = connections.selected_account(provider) if provider in connections.PROVIDERS else None
+            except connections.ConnectionError as exc:
+                raise ProviderError(str(exc)) from None
+            if provider in connections.PROVIDERS and account is None:
+                raise ProviderError(f"Connect {CONNECTED_ERRORS[provider][0]} on the Models page.")
+            await key_for(provider, account)
+            accounts[provider] = account
+        routing[name] = {"provider": provider, "model": cfg.get("model", ""), "account": accounts[provider]}
+    return routing
 
 
 def _check(r, provider):
@@ -65,7 +116,64 @@ def _check(r, provider):
     return r
 
 
+def _check_connected(response, provider):
+    if response.is_success:
+        return response
+    name, reconnect, billing = CONNECTED_ERRORS[provider]
+    status = response.status_code
+    if status in (401, 403):
+        raise ProviderError(f"{name} access was denied. {reconnect}, or check access to the selected model.")
+    if status in (402, 429):
+        raise ProviderError(f"{name} usage is unavailable. Please {billing} and try again.")
+    if status in (400, 404, 422):
+        raise ProviderError(f"{name} rejected this request. Check the selected model or voice in Models.")
+    raise ProviderError(f"{name} is unavailable. Try again later.")
+
+
+async def _sse_events(lines):
+    data = []
+    async for line in lines:
+        if line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
+        elif not line and data:
+            yield json.loads("\n".join(data))
+            data.clear()
+
+
+async def _chatgpt_text(key, model, system, prompt):
+    body = {"model": model, "instructions": system, "input": [{"role": "user", "content": prompt}],
+            "store": False, "stream": True}
+    parts = []
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            async with client.stream("POST", f"{connections.OPENAI_RESOURCE}/responses",
+                                     headers={"Authorization": f"Bearer {key}"}, json=body) as response:
+                _check_connected(response, "chatgpt")
+                async for event in _sse_events(response.aiter_lines()):
+                    event_type = event["type"]
+                    if event_type == "response.output_text.delta":
+                        parts.append(event["delta"])
+                    elif event_type in {"response.failed", "response.incomplete", "error",
+                                        "response.refusal.delta", "response.refusal.done"}:
+                        raise ProviderError("ChatGPT plan did not complete this request. Check usage or try another available model.")
+                    elif event_type == "response.completed":
+                        text = "".join(parts)
+                        if not text.strip():
+                            raise ProviderError("ChatGPT plan completed without usable text. Try another available model.")
+                        usage = event["response"].get("usage") or {}
+                        return text, usage.get("input_tokens", 0), usage.get("output_tokens", 0)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        raise ProviderError("ChatGPT plan returned an interrupted or invalid response. Try again.") from None
+    raise ProviderError("ChatGPT plan ended before completing the response. Try again.")
+
+
 async def _post(provider, url, headers, body, tries=3):
+    if provider in CONNECTED_ERRORS:
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                return _check_connected(await client.post(url, headers=headers, json=body), provider)
+        except httpx.HTTPError:
+            raise ProviderError(f"{CONNECTED_ERRORS[provider][0]} could not be reached. Try again.") from None
     last = None
     async with httpx.AsyncClient(timeout=TIMEOUT) as c:
         for attempt in range(tries):
@@ -77,7 +185,6 @@ async def _post(provider, url, headers, body, tries=3):
                 if r.status_code not in (408, 409, 429) and r.status_code < 500:
                     return _check(r, provider)
                 last = ProviderError(f"{provider} returned {r.status_code}: {r.text[:400]}")
-            import asyncio
             await asyncio.sleep(2 ** attempt * 2)
     raise last
 
@@ -106,7 +213,7 @@ async def complete(comp, task, system, prompt, ctx=None):
     """Run one text-model call for a component. Returns (text, usage)."""
     cfg = await component(comp)
     provider, model = cfg["provider"], cfg.get("model", "")
-    key = await key_for(provider)
+    key = await key_for(provider, cfg.get("account"))
     t0 = time.monotonic()
     usage = {"component": comp, "task": task, "provider": provider, "model": model}
     if provider == "demo":
@@ -127,17 +234,24 @@ async def complete(comp, task, system, prompt, ctx=None):
             raise ProviderError("anthropic stopped at the output limit before finishing.")
         text = "".join(b.text for b in msg.content if b.type == "text")
         tin, tout = msg.usage.input_tokens, msg.usage.output_tokens
-    elif provider in ("openai", "openrouter"):
-        url = ("https://api.openai.com/v1" if provider == "openai" else "https://openrouter.ai/api/v1") + "/chat/completions"
+    elif provider == "chatgpt":
+        text, tin, tout = await _chatgpt_text(key, model, system, prompt)
+    elif provider in ("openai", "openrouter", "openrouter-connected", "grok"):
+        url = {"openai": connections.OPENAI_RESOURCE, "grok": GROK}.get(provider, OPENROUTER) + "/chat/completions"
         body = {"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
-        if provider == "openrouter":
+        if provider in ("openrouter", "openrouter-connected"):
             body["usage"] = {"include": True}
-        j = (await _post(provider, url, {"Authorization": f"Bearer {key}"}, body)).json()
-        if not j.get("choices"):
-            raise ProviderError(f"{provider} returned no choices: {str(j)[:300]}")
-        text = j["choices"][0]["message"].get("content") or ""
-        u = j.get("usage") or {}
-        tin, tout = u.get("prompt_tokens", 0), u.get("completion_tokens", 0)
+        response = await _post(provider, url, {"Authorization": f"Bearer {key}"}, body)
+        try:
+            j = response.json()
+            choice = j["choices"][0]
+            text = choice["message"].get("content") or ""
+            if provider in CONNECTED_ERRORS and (choice.get("finish_reason") != "stop" or not text.strip()):
+                raise ValueError("No completed text")
+            u = j.get("usage") or {}
+            tin, tout = u.get("prompt_tokens", 0), u.get("completion_tokens", 0)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            raise ProviderError(f"{provider} did not return a complete text response. Check the selected model.") from None
         if u.get("cost") is not None:
             usage["cost_usd"] = u["cost"]
     elif provider == "google":
@@ -195,12 +309,39 @@ def _mp3_seconds(data):
     return MP3(io.BytesIO(data)).info.length
 
 
+def _join_mp3(parts):
+    # Each chunk has its own duration header; remux so the player can seek through all chunks.
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            names = [f"chunk-{i}.mp3" for i in range(len(parts))]
+            for name, audio in zip(names, parts):
+                (folder / name).write_bytes(audio)
+            (folder / "inputs.txt").write_text("".join(f"file {name}\n" for name in names))
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-v", "error", "-f", "concat", "-safe", "1",
+                 "-protocol_whitelist", "file", "-i", "inputs.txt",
+                 "-map", "0:a:0", "-c:a", "copy", "joined.mp3"],
+                cwd=folder, check=True, timeout=30, stderr=subprocess.DEVNULL,
+            )
+            return (folder / "joined.mp3").read_bytes()
+    except (OSError, subprocess.SubprocessError):
+        raise ProviderError("Could not join OpenRouter narration. Check that FFmpeg is installed and retry.") from None
+
+
 def _chunks(sentences, limit):
     out, cur = [], ""
     for s in sentences:
+        s = s.strip()
         if cur and len(cur) + len(s) + 1 > limit:
             out.append(cur)
             cur = ""
+        while len(s) > limit:
+            split = s.rfind(" ", 0, limit + 1)
+            if split <= 0:
+                split = limit
+            out.append(s[:split])
+            s = s[split:].lstrip()
         cur = (cur + " " + s).strip()
     if cur:
         out.append(cur)
@@ -211,6 +352,14 @@ async def _speak_chunk(provider, voice, key, text):
     """Returns (audio bytes, mime, duration, words or None)."""
     if provider == "demo":
         return mock.speech(text)
+    if provider == "openrouter-connected":
+        from mutagen import MutagenError
+        r = await _post(provider, f"{OPENROUTER}/audio/speech", {"Authorization": f"Bearer {key}"},
+                        {"model": OPENROUTER_SPEECH, "voice": voice, "input": text, "response_format": "mp3"})
+        try:
+            return r.content, "audio/mpeg", _mp3_seconds(r.content), None
+        except MutagenError:
+            raise ProviderError("OpenRouter did not return playable MP3 narration.") from None
     if provider == "elevenlabs":
         j = (await _post(provider, f"https://api.elevenlabs.io/v1/text-to-speech/{voice}/with-timestamps",
                          {"xi-api-key": key}, {"text": text, "model_id": "eleven_multilingual_v2"})).json()
@@ -247,18 +396,28 @@ async def speak(sentences):
     """Narrate a list of sentences. Returns (bytes, mime, duration, words, estimated, usage)."""
     cfg = await component("voice")
     provider, voice = cfg["provider"], cfg.get("model", "")
-    key = await key_for(provider)
-    limit = {"elevenlabs": 2500, "openai": 3500, "google": 600}.get(provider, 100000)
+    account = cfg.get("account")
+    key = await key_for(provider, account)
+    if provider == "openrouter-connected":
+        voices = await _connected_models(provider, "voice", key)
+        if voice not in {v["id"] for v in voices}:
+            raise ProviderError("Choose a published OpenRouter voice on the Models page.")
+    limit = {"elevenlabs": 2500, "openai": 3500, "google": 600, "openrouter-connected": 5000}.get(provider, 100000)
     t0 = time.monotonic()
     parts, words, offset, estimated, mime = [], [], 0.0, False, "audio/mpeg"
     for chunk in _chunks(sentences, limit):
+        if provider == "openrouter-connected":
+            key = await key_for(provider, account)
         audio, mime, dur, ws = await _speak_chunk(provider, voice, key, chunk)
         if ws is None:
             ws, estimated = estimate_words(chunk, dur), True
         words += [{"w": w["w"], "s": round(w["s"] + offset, 3), "e": round(w["e"] + offset, 3)} for w in ws]
         parts.append(audio)
         offset += dur
-    data = mock.join_wav(parts) if mime == "audio/wav" else b"".join(parts)
+    if provider == "openrouter-connected" and len(parts) > 1:
+        data = await asyncio.to_thread(_join_mp3, parts)
+    else:
+        data = mock.join_wav(parts) if mime == "audio/wav" else b"".join(parts)
     usage = {"component": "voice", "task": "speak", "provider": provider, "model": voice,
              "chars": sum(len(s) for s in sentences), "seconds": round(time.monotonic() - t0, 2)}
     return data, mime, round(offset, 3), words, estimated, usage
@@ -266,11 +425,37 @@ async def speak(sentences):
 
 # ---------------------------------------------------------------- model lists
 
+async def _connected_models(provider, kind, key):
+    if kind == "voice":
+        url = f"{OPENROUTER}/audio/speech/models/{OPENROUTER_SPEECH}"
+    else:
+        urls = {"chatgpt": f"{connections.OPENAI_RESOURCE}/models", "grok": f"{GROK}/language-models"}
+        url = urls.get(provider, f"{OPENROUTER}/models")
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            payload = _check_connected(await client.get(url, headers={"Authorization": f"Bearer {key}"}), provider).json()
+        if kind == "voice":
+            model = payload.get("data", payload)
+            speech = next((out for out in model["output_modalities"] if out["type"] == "speech"), {})
+            voice = speech.get("supported_parameters", {}).get("voice", {})
+            return [{"id": v, "name": v} for v in voice.get("values", [])] if voice.get("type") == "enum" else []
+        if provider == "chatgpt":
+            return [{"id": m["slug"], "name": m["display_name"]} for m in payload["models"] if m["visibility"] == "list"]
+        if provider == "grok":
+            return [{"id": m["id"], "name": m["id"]} for m in payload["models"]
+                    if "text" in m["input_modalities"] and "text" in m["output_modalities"]]
+        return sorted(({"id": m["id"], "name": m.get("name", m["id"])} for m in payload["data"]), key=lambda m: m["id"])
+    except (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError):
+        raise ProviderError(f"Could not load the {CONNECTED_ERRORS[provider][0]} catalog. Try again.") from None
+
+
 async def list_models(provider, kind):
     """Model ids (text) or voice ids (voice) the saved key can use."""
     if provider == "demo":
         return [{"id": "demo", "name": "Built-in demo (no key, placeholder content)"}]
     key = await key_for(provider)
+    if provider in CONNECTED_ERRORS:
+        return await _connected_models(provider, kind, key)
     async with httpx.AsyncClient(timeout=30) as c:
         if kind == "voice":
             if provider == "openai":

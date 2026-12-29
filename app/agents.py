@@ -237,19 +237,32 @@ class Orchestrator:
             extra["step"] = step
         await db.save_lesson(self.id, state=state, **extra)
 
+    async def finish_batch(self, work):
+        # A failed request must not make the lesson retryable while siblings still save state.
+        results = await asyncio.gather(*work, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return results
+
     def flag(self, state, gate, text, section=None):
         f = {"gate": gate, "text": text, "section": section}
         if f not in state["flags"]:
             state["flags"].append(f)
 
     async def run(self):
+        token = None
         try:
-            await self._run()
+            row = await db.one("SELECT * FROM lessons WHERE id=%s", self.id)
+            token = providers.lesson_routing.set(row["state"].get("routing", {}))
+            await self._run(row)
         except Exception as e:  # reported to the user, never swallowed
             await db.save_lesson(self.id, status="failed", error=f"{type(e).__name__}: {e}")
+        finally:
+            if token is not None:
+                providers.lesson_routing.reset(token)
 
-    async def _run(self):
-        row = await db.one("SELECT * FROM lessons WHERE id=%s", self.id)
+    async def _run(self, row):
         state, opts, paper = row["state"], row["options"], row["paper_text"]
         state.setdefault("flags", [])
         state.setdefault("redos", {"planner": 0, "narrator": 0, "quiz": 0, "board": 0})
@@ -296,10 +309,10 @@ class Orchestrator:
             if "audio" not in sec:
                 sec["audio"] = await self.narrator.record(self.id, i, sec["sentences"])
                 await self.save(state)
-        await asyncio.gather(*(rec(i, s) for i, s in enumerate(state["sections"])))
+        await self.finish_batch(rec(i, s) for i, s in enumerate(state["sections"]))
 
         await self.save(state, "Drawing the board")
-        await asyncio.gather(*(self._draw(state, i) for i in range(len(state["sections"]))))
+        await self.finish_batch(self._draw(state, i) for i in range(len(state["sections"])))
 
         await self.save(state, "Checking the lesson")
         for i, sec in enumerate(state["sections"]):
@@ -366,7 +379,7 @@ class Orchestrator:
                     issues = await self.judge.script(secs[i], paper)
                     return i, found, issues
 
-                results = await asyncio.gather(*(write(i, p) for i, p in todo.items()))
+                results = await self.finish_batch(write(i, p) for i, p in todo.items())
                 todo = {}
                 for i, found, issues in results:
                     secs[i]["script_problems"], secs[i]["faith_issues"] = found, issues

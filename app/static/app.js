@@ -94,9 +94,23 @@ async function lesson(id, sub) {
   const box = h('div', { class: 'card' });
   view.replaceChildren(h('div', { class: 'narrow' }, h('h1', {}, L.title || 'New lesson'), box));
   if (L.status === 'failed') {
+    const retryNote = h('div');
+    const retry = (current) => async ({ currentTarget: button }) => {
+      if (current && !confirm('Resume unfinished steps using the current Models settings and connected accounts? Their usage or charges apply.')) return;
+      button.disabled = true;
+      try {
+        await api('/lessons/' + id + '/retry' + (current ? '?use_current_models=true' : ''), { method: 'POST' });
+        route();
+      } catch (e) {
+        retryNote.replaceChildren(msg(e.message));
+        button.disabled = false;
+      }
+    };
     box.append(msg('Generation stopped: ' + L.error),
-      h('div', { class: 'muted' }, 'Finished steps are kept. Retrying resumes from the step that failed.'),
-      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: async () => { await api('/lessons/' + id + '/retry', { method: 'POST' }); route(); } }, 'Retry'),
+      h('div', { class: 'muted' }, 'Finished steps are kept. Retry uses this lesson’s saved model selections when available.'),
+      retryNote,
+      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: retry(false) }, 'Retry'),
+        h('button', { onclick: retry(true) }, 'Retry with current Models settings'),
         h('a', { href: '#/models' }, 'Check model settings')));
     return;
   }
@@ -322,6 +336,7 @@ function player(L, mediaRoot) {
         send.disabled = false;
       } }, 'Ask');
       pane.replaceChildren(thread, h('label', {}, 'Ask about this paper', q), h('label', { class: 'check' }, draw, 'Draw the answer on the board'),
+        h('div', { class: 'muted' }, 'Questions use the current tutor and board model settings. Their usage or charges apply.'),
         h('div', { class: 'row' }, send, h('button', { onclick: () => { st.tutor = null; rebuildBoard(); } }, 'Back to lesson board')));
     }
   }
@@ -363,29 +378,96 @@ async function report(L) {
 }
 
 // ------------------------------------------------------------------ models
-async function models() {
+const LOCAL_MODELS = 'http://127.0.0.1:8080';
+const PROVIDER_LABELS = {
+  anthropic: 'Claude (Anthropic API key)', openai: 'OpenAI (API key)', google: 'Gemini (Google API key)',
+  openrouter: 'OpenRouter (manual API key)', 'openrouter-connected': 'Connected OpenRouter (OpenRouter credits)',
+  chatgpt: 'Using ChatGPT plan (plan usage or credits)', grok: 'Direct Grok (developer API billing)',
+  elevenlabs: 'ElevenLabs (API key)', demo: 'Demo (no key)',
+};
+const CONNECTION_RESULTS = {
+  connected: 'Connection ready. Your model selections and saved API keys were not changed.',
+  cancelled: 'Authorization was cancelled. Your previous connection was not changed.',
+  expired: 'This authorization attempt expired or did not match this browser. Try connecting again.',
+  failed: 'Authorization could not be completed. Your previous connection was not changed. Try reconnecting.',
+  'plan-not-authorized': 'ChatGPT plan use was not authorized. Check your plan and consent, then reconnect.',
+};
+
+async function renderConnections(panel, reloadCatalogs) {
+  const note = h('div');
+  if (location.origin !== LOCAL_MODELS) {
+    panel.replaceChildren(h('h2', {}, 'Connected accounts'),
+      h('p', { class: 'muted' }, 'Manage your connections at ', h('a', { href: LOCAL_MODELS + '/#/models' }, LOCAL_MODELS), '.'));
+    return;
+  }
+  const external = (href, label) => h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label);
+  async function action(button, run) {
+    button.disabled = true;
+    try { await run(); } catch (e) { note.replaceChildren(msg(e.message)); }
+    finally { button.disabled = false; }
+  }
+  const start = (provider, account) => async ({ currentTarget }) => action(currentTarget, async () => {
+    const result = await api(`/connections/${provider}/start`, { method: 'POST', json: { account: account || null } });
+    location.assign(result.url);
+  });
+  const disconnect = (provider, confirmed) => async ({ currentTarget }) => action(currentTarget, async () => {
+    const { revoked } = await api('/connections/' + provider, { method: 'DELETE' });
+    await refresh();
+    reloadCatalogs();
+    note.replaceChildren(msg(revoked ? confirmed : 'Signed out locally. Revoke app access in ChatGPT Settings.', revoked));
+  });
+  async function refresh() {
+    const { chatgpt, openrouter } = await api('/connections');
+    const active = chatgpt.accounts.find((account) => account.id === chatgpt.active);
+    const picker = h('select', {}, h('option', { value: '', selected: !active }, 'Register another account'),
+      chatgpt.accounts.map((account) => h('option', { value: account.id, selected: account.id === chatgpt.active }, account.label)));
+    panel.replaceChildren(h('h2', {}, 'Connected accounts'), h('div', { class: 'grid' },
+      h('section', {}, h('h3', {}, 'ChatGPT plan'), h('p', { class: 'muted' },
+        active ? 'Active account: ' + active.label : 'Not signed in. Use eligible ChatGPT plan usage or credits for text.'),
+        chatgpt.accounts.length ? h('label', {}, 'ChatGPT account', picker) : null,
+        h('div', { class: 'row' }, h('button', { onclick: (e) => start('chatgpt', picker.value)(e) }, 'Continue with ChatGPT'),
+          active ? h('button', { onclick: disconnect('chatgpt', 'Signed out of ChatGPT.') }, 'Sign out of ChatGPT') : null),
+        external('https://chatgpt.com/#settings/Usage', 'Manage ChatGPT usage')),
+      h('section', {}, h('h3', {}, 'OpenRouter'), h('p', { class: 'muted' }, openrouter.connected
+        ? 'Connected. Text and narration use this account’s OpenRouter credits.'
+        : 'Not connected. Authorize OpenRouter to use its credits for text and narration.'),
+        h('div', { class: 'row' }, h('button', { onclick: start('openrouter-connected') },
+          openrouter.connected ? 'Reconnect OpenRouter' : 'Connect OpenRouter'),
+          openrouter.connected ? h('button', { onclick: disconnect('openrouter-connected', 'Disconnected locally. To revoke the key, open OpenRouter key settings.') }, 'Disconnect OpenRouter') : null),
+        h('div', { class: 'row' }, external('https://openrouter.ai/credits', 'Manage OpenRouter credits'),
+          external('https://openrouter.ai/settings/keys', 'OpenRouter key settings')))),
+    note);
+  }
+  await refresh();
+}
+
+async function models(result) {
   const S = await api('/settings');
   const note = h('div');
+  const panel = h('div', { class: 'card' }, h('h2', {}, 'Connected accounts'));
   const rows = Object.entries(S.labels).map(([id, label]) => {
     const voice = id === 'voice', cfg = S.components[id] || {};
     const list = h('datalist', { id: 'dl-' + id });
-    const prov = h('select', {}, h('option', { value: '' }, 'Choose…'), (voice ? S.voice_providers : S.text_providers).map((p) => h('option', { value: p, selected: cfg.provider === p }, p === 'demo' ? 'Demo (no key)' : p)));
+    const prov = h('select', {}, h('option', { value: '' }, 'Choose…'), (voice ? S.voice_providers : S.text_providers).map((p) => h('option', { value: p, selected: cfg.provider === p }, PROVIDER_LABELS[p] || p)));
     const model = h('input', { type: 'text', value: cfg.model || '', placeholder: voice ? 'Voice id' : 'Model id' });
     model.setAttribute('list', 'dl-' + id);
     const hint = h('div', { class: 'muted' });
+    let request = 0;
     const load = async () => {
+      const version = ++request;
       list.replaceChildren(); hint.textContent = '';
       if (!prov.value) return;
       if (prov.value === 'demo') { model.value = 'demo'; return; }
       try {
         const ms = await api('/models/' + prov.value + '?kind=' + (voice ? 'voice' : 'text'));
+        if (version !== request) return;
         list.replaceChildren(...ms.map((m) => h('option', { value: m.id }, m.name)));
         hint.textContent = ms.length + ' available. Start typing to pick one.';
-      } catch (e) { hint.textContent = e.message; }
+      } catch (e) { if (version === request) hint.textContent = e.message; }
     };
     prov.onchange = () => { model.value = ''; load(); };
     load();
-    return { id, prov, model, el: h('div', { class: 'comp' }, h('div', {}, h('strong', {}, label), hint), h('label', {}, 'Provider', prov), h('label', {}, voice ? 'Voice' : 'Model', model, list)) };
+    return { id, prov, model, load, el: h('div', { class: 'comp' }, h('div', {}, h('strong', {}, label), hint), h('label', {}, 'Provider', prov), h('label', {}, voice ? 'Voice' : 'Model', model, list)) };
   });
   const keys = Object.entries(S.keys).map(([p, state]) => ({ p, input: h('input', { type: 'password', autocomplete: 'off', placeholder: state === 'env' ? 'Set by environment variable' : state === 'saved' ? 'Saved. Paste to replace' : 'Paste key', disabled: state === 'env' }) }));
   const save = async () => {
@@ -396,6 +478,8 @@ async function models() {
   };
   view.replaceChildren(h('div', { class: 'narrow' }, h('h1', {}, 'Models'),
     h('div', { class: 'muted' }, 'Pick a provider and model for each part of the lesson. Parts are independent. Save keys first so model lists can load.'),
+    result ? msg(result, result === CONNECTION_RESULTS.connected) : null,
+    panel,
     h('div', { class: 'card' }, h('h2', {}, 'API keys'), h('div', { class: 'muted' }, 'Keys are stored in the app database on the server and are never sent back to the browser.'),
       h('div', { class: 'grid' }, keys.map((k) => h('label', {}, k.p, k.input)))),
     h('div', { class: 'card' }, h('h2', {}, 'Components'), rows.map((r) => r.el),
@@ -404,15 +488,19 @@ async function models() {
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: save }, 'Save'),
       h('button', { onclick: () => { rows.forEach((r) => { r.prov.value = 'demo'; r.model.value = 'demo'; }); save(); } }, 'Use the demo provider for everything'),
       h('span', { class: 'muted' }, 'The demo provider needs no keys and produces placeholder lessons with silent audio.'))));
+  renderConnections(panel, () => rows.forEach((row) => row.load()))
+    .catch((e) => panel.append(msg(e.message)));
 }
 
 // ------------------------------------------------------------------ router
 function route() {
   if (cleanup) { cleanup(); cleanup = null; }
   const parts = location.hash.replace(/^#\/?/, '').split('/');
+  const result = parts[0] === 'models' && Object.hasOwn(CONNECTION_RESULTS, parts[2]) ? CONNECTION_RESULTS[parts[2]] : null;
+  if (parts[0] === 'models' && parts.length > 1) history.replaceState(null, '', '/#/models');
   document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === (parts[0] === 'models' ? 'models' : 'home')));
   const run = parts[0] === 'lesson' && parts[1] ? lesson(parts[1], parts[2])
-    : parts[0] === 'sample' ? sampleLesson() : parts[0] === 'models' ? models() : home();
+    : parts[0] === 'sample' ? sampleLesson() : parts[0] === 'models' ? models(result) : home();
   Promise.resolve(run).catch((e) => view.replaceChildren(h('div', { class: 'narrow' }, msg(e.message))));
 }
 window.addEventListener('hashchange', route);
