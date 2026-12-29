@@ -31,26 +31,27 @@ PAPER_LIMIT = 400_000
 DATA = Path(os.environ.get("DATA_DIR", "./data"))
 class LessonPlanner(Agent):
     component = "planner"
-    role = "You design lessons that teach one research paper to one learner. You only use what the paper says."
+    role = "You design lessons for one learner. Use only what the source says."
 
     async def digest(self, paper):
         d = await self.ask("digest", (
-            "Read this paper and return JSON {\"title\": str, \"authors\": str, \"summary\": str (3-5 sentences), "
-            "\"key_points\": [{\"point\": str, \"quote\": str}]} with the 8-15 ideas a learner must understand. "
-            "Each quote is copied word for word from the paper.\n\n<paper>\n" + paper + "\n</paper>"),
+            f"Read this {self.source} and return JSON {{\"title\": str, \"authors\": str, \"summary\": str (3-5 sentences), "
+            "\"key_points\": [{\"point\": str, \"quote\": str}]} with up to 15 ideas a learner must understand. "
+            f"Leave authors blank if the {self.source} does not name them. "
+            f"Copy each quote word for word from the {self.source}.\n\n<source>\n" + paper + "\n</source>"),
             {"paper": paper}, component="reader")
         if not isinstance(d.get("title"), str) or not isinstance(d.get("key_points"), list):
-            raise providers.ProviderError("Paper reader returned a digest without title or key_points.")
+            raise providers.ProviderError("Source reader returned a digest without title or key_points.")
         return d
 
     async def plan(self, digest, opts, problems=()):
         minutes, n = LENGTHS[opts["length"]]
         p = await self.ask("plan", (
-            f"Plan a {minutes}-minute narrated chalkboard lesson on this paper for {AUDIENCES[opts['audience']]}.\n"
+            f"Plan a {minutes}-minute narrated chalkboard lesson on this {self.source} for {AUDIENCES[opts['audience']]}.\n"
             f"Return JSON {{\"objectives\": [3-5 strings, each starting with a verb], \"sections\": [exactly {n} of "
             "{\"title\": str, \"goal\": str, \"key_points\": [str]}]}. Order the sections so every concept is "
             "introduced before it is used. Every objective must be taught by at least one section.\n\n"
-            "Paper digest:\n" + json.dumps(digest, ensure_ascii=False) + feedback_block(problems)), {"n_sections": n})
+            f"{self.source.capitalize()} digest:\n" + json.dumps(digest, ensure_ascii=False) + feedback_block(problems)), {"n_sections": n})
         return p
 
     @staticmethod
@@ -75,9 +76,9 @@ class LessonPlanner(Agent):
             "(0-based section the question follows), \"objective\": int (0-based objective it tests), \"question\": "
             "str, \"options\": [4 strings], \"correct\": int (0-3), \"explain\": str}]}. Write at least one question "
             "per objective. Every question must be answerable from the lesson narration alone, and the correct "
-            "answer must be true according to the paper.\n\nObjectives:\n"
+            f"answer must be true according to the {self.source}.\n\nObjectives:\n"
             + "\n".join(f"{i}. {o}" for i, o in enumerate(plan["objectives"]))
-            + "\n\n<lesson>\n" + lesson + "\n</lesson>\n\n<paper>\n" + paper + "\n</paper>" + feedback_block(problems)),
+            + "\n\n<lesson>\n" + lesson + "\n</lesson>\n\n<source>\n" + paper + "\n</source>" + feedback_block(problems)),
             {"paper": paper, "objectives": plan["objectives"], "n_sections": len(state["sections"]),
              "first_sentences": [s["sentences"][0]["text"] for s in state["sections"]]}, component="quiz")
 
@@ -104,8 +105,8 @@ class LessonPlanner(Agent):
 
 class Narrator(Agent):
     component = "narrator"
-    role = ("You write the spoken script for a narrated chalkboard lesson on a research paper. You speak plainly, "
-            "one idea per sentence, and you never state anything the paper does not support.")
+    role = ("You write the spoken script for a narrated chalkboard lesson. Speak plainly, "
+            "one idea per sentence, and do not state anything the source does not support.")
 
     async def script(self, state, index, paper, opts, target, problems=()):
         plan = state["plan"]
@@ -139,16 +140,16 @@ class Narrator(Agent):
             "Prefer diagrams and equations over copying the sentence.\n"
             f"- The first sentence has a cue. Never go more than {MAX_WORDS_BETWEEN_CUES - 7} spoken words without a new cue. "
             "The board is cleared at the start of each section and fills up, so plan 6-14 cues that fit one board.\n"
-            "- Every fact, number and equation must come from the paper. If you simplify or use an analogy, say so "
+            f"- Every fact, number and equation must come from the {self.source}. If you simplify or use an analogy, say so "
             "out loud (for example \"roughly speaking\" or \"as an analogy\").\n\n"
             + image_guide
             + (f"Your previous script:\n{json.dumps(prev, ensure_ascii=False)}\n\n" if prev else "")
-            + "<paper>\n" + paper + "\n</paper>" + feedback_block(problems)),
+            + "<source>\n" + paper + "\n</source>" + feedback_block(problems)),
             {"paper": paper, "index": index, "n_sections": len(plan["sections"]), "target_words": target,
              "source_images": figures, "generate_images": opts.get("generate_images", False)})
 
     @staticmethod
-    def script_problems(script, target, paper):
+    def script_problems(script, target, paper, source="paper"):
         ss = script.get("sentences")
         if not isinstance(ss, list) or not ss or not all(
                 isinstance(s, dict) and isinstance(s.get("text"), str) and s["text"].strip() for s in ss):
@@ -173,7 +174,7 @@ class Narrator(Agent):
             for n in re.findall(r"\d[\d,]*\.?\d*", s["text"] + " " + (s["cue"] or "")):
                 n = n.rstrip(".,").replace(",", "")
                 if (len(n) > 1 or "." in n) and n not in flat:
-                    out.append(f"sentence {i + 1} uses the number {n}, which does not appear in the paper")
+                    out.append(f"sentence {i + 1} uses the number {n}, which does not appear in the {source}")
         return out
 
     async def record(self, lesson_id, index, sentences):
@@ -264,15 +265,18 @@ class Orchestrator:
 
     async def _run(self, row):
         state, opts, paper = row["state"], row["options"], row["paper_text"]
+        source = "transcript" if opts.get("source_kind") == "transcript" else "paper"
+        for agent in (self.planner, self.narrator, self.judge):
+            agent.source = source
         state.setdefault("flags", [])
         state.setdefault("redos", {"planner": 0, "narrator": 0, "quiz": 0, "board": 0})
         await db.save_lesson(self.id, status="running", error=None)
         if len(paper) > PAPER_LIMIT:
             raise providers.ProviderError(
-                f"The paper is {len(paper):,} characters, over the {PAPER_LIMIT:,} limit this version reads in one pass.")
+                f"The {source} is {len(paper):,} characters, over the {PAPER_LIMIT:,} limit this version reads in one pass.")
 
         if "digest" not in state:
-            await self.save(state, "Reading the paper")
+            await self.save(state, f"Reading the {source}")
             state["digest"] = await self.planner.digest(paper)
             await self.save(state, title=state["digest"]["title"][:200])
 
@@ -339,7 +343,7 @@ class Orchestrator:
             if source and not (folder / source["file"]).is_file():
                 source = None
             if requested and attempted < media.MAX_GENERATED and "image_generation" not in section:
-                # A restart cannot tell whether OpenAI received a request that did not finish.
+                # A restart cannot tell whether the provider accepted an unfinished request.
                 section["image_generation"] = None
                 attempted += 1
                 await self.save(state, "Preparing lesson illustrations")
@@ -350,7 +354,9 @@ class Orchestrator:
                             "kind": "generated", "file": media.store_image(folder, normalized),
                             "t": requested["t"], "alt": requested["alt"],
                         }
-                except (providers.ProviderError, OSError):
+                except providers.ProviderError as exc:
+                    self.flag(state, "media", str(exc), i)
+                except OSError:
                     pass
                 await self.save(state)
             generated = section.get("image_generation")
@@ -370,7 +376,7 @@ class Orchestrator:
 
                 async def write(i, problems):
                     script = await self.narrator.script(state, i, paper, opts, target, problems)
-                    found = self.narrator.script_problems(script, target, paper)
+                    found = self.narrator.script_problems(script, target, paper, self.narrator.source)
                     if found == ["sentences must be a non-empty list of {text, cue}"]:
                         if "sentences" not in secs[i]:
                             raise providers.ProviderError(f"Narrator returned no usable script for section {i + 1}.")
@@ -383,7 +389,7 @@ class Orchestrator:
                 todo = {}
                 for i, found, issues in results:
                     secs[i]["script_problems"], secs[i]["faith_issues"] = found, issues
-                    msgs = found + [f"sentence {x['sentence']} is {x['verdict']} by the paper: {x['reason']}" for x in issues]
+                    msgs = found + [f"sentence {x['sentence']} is {x['verdict']} by the {self.judge.source}: {x['reason']}" for x in issues]
                     if msgs:
                         todo[i] = msgs
                 await self.save(state)

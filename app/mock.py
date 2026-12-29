@@ -21,15 +21,16 @@ def _sentences(text):
 
 def text(task, ctx):
     paper = ctx.get("paper", "")
-    sents = _sentences(paper) or ["This demo lesson has no paper text to draw on."]
+    source = ctx.get("source_label", "paper")
+    sents = _sentences(paper) or [f"This demo lesson has no {source} text to draw on."]
     if task == "digest":
-        title = next((ln.strip() for ln in paper.splitlines() if len(ln.strip()) > 8), "Untitled paper")
+        title = next((ln.strip() for ln in paper.splitlines() if len(ln.strip()) > 8), f"Untitled {source}")
         return json.dumps({"title": title[:120], "authors": "", "summary": " ".join(sents[:2]),
                            "key_points": [{"point": s, "quote": s} for s in sents[:5]]})
     if task == "plan":
-        return json.dumps({"objectives": ["Recall how the paper opens", "Recall the paper's middle argument",
-                                          "Recall how the paper closes"],
-                           "sections": [{"title": f"Part {i + 1}", "goal": f"Walk through part {i + 1} of the paper",
+        return json.dumps({"objectives": [f"Recall how the {source} opens", f"Recall the {source}'s middle argument",
+                                          f"Recall how the {source} closes"],
+                           "sections": [{"title": f"Part {i + 1}", "goal": f"Walk through part {i + 1} of the {source}",
                                          "key_points": []} for i in range(ctx.get("n_sections", 3))]})
     if task == "script":
         n, i, target = ctx["n_sections"], ctx["index"], ctx["target_words"]
@@ -50,7 +51,7 @@ def text(task, ctx):
         if ctx.get("generate_images"):
             later = next((s for s in out[1:] if s["cue"]), None)
             if later:
-                later["image"] = {"concept": "A learner studying a research paper and connecting its ideas."}
+                later["image"] = {"concept": f"A learner studying a {source} and connecting its ideas."}
         return json.dumps({"sentences": out})
     if task == "board":
         cues = []
@@ -66,18 +67,19 @@ def text(task, ctx):
         for i, obj in enumerate(ctx["objectives"]):
             sec = min(i, ctx["n_sections"] - 1)
             right = ctx["first_sentences"][sec]
-            wrong = [s for s in sents if s != right][:3] or ["Not stated in the paper"] * 3
+            not_stated = f"Not stated in the {source}"
+            wrong = [s for s in sents if s != right][:3]
             qs.append({"after_section": sec, "objective": i,
                        "question": f"Which sentence was read out in part {sec + 1}?",
-                       "options": [right] + (wrong + ["Not stated in the paper"] * 3)[:3], "correct": 0,
-                       "explain": "This sentence is quoted directly from the paper."})
+                       "options": [right] + (wrong + [not_stated] * 3)[:3], "correct": 0,
+                       "explain": f"This sentence is quoted directly from the {source}."})
         return json.dumps({"questions": qs})
     if task in ("judge_script", "judge_quiz"):
         return json.dumps({"issues": []})
     if task == "judge_teach":
         return json.dumps({"scores": {k: {"score": 5, "reason": "Demo judge: always passes."} for k in ctx["items"]}})
     if task == "tutor":
-        return json.dumps({"answer": "Demo tutor: the closest passage in the paper is quoted below.",
+        return json.dumps({"answer": f"Demo tutor: the closest passage in the {source} is quoted below.",
                            "quote": sents[0], "elements": [{"t": "text", "x": 40, "y": 60, "text": "see quoted passage",
                                                            "size": 24, "color": "hi"}]})
     if task == "judge_tutor":

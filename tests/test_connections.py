@@ -289,7 +289,8 @@ def test_job_routing_refuses_replaced_connection_until_explicit_retry(local, mon
 
     monkeypatch.setattr(db, "get_setting", get_setting)
     lesson_id = "1dfda282-5073-4045-a67d-377ea739e2d5"
-    row = {"id": lesson_id, "status": "failed", "state": {"routing": asyncio.run(providers.snapshot()), "plan": {}}}
+    row = {"id": lesson_id, "status": "failed", "options": {},
+           "state": {"routing": asyncio.run(providers.snapshot()), "plan": {}}}
     assert row["state"]["routing"]["reader"]["account"] == "first"
 
     async def one(*_):

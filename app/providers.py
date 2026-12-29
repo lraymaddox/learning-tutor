@@ -17,11 +17,12 @@ from pathlib import Path
 import anthropic
 import httpx
 
-from . import connections, db, mock
+from . import connections, db, elevenlabs, minimax, mock
 from .media import MAX_IMAGE_BYTES
+from .provider_errors import ProviderError
 
-TEXT_PROVIDERS = ["anthropic", "openai", "chatgpt", "google", "openrouter", "openrouter-connected", "grok", "demo"]
-VOICE_PROVIDERS = ["elevenlabs", "openai", "google", "openrouter-connected", "demo"]
+TEXT_PROVIDERS = ["anthropic", "openai", "chatgpt", "google", "openrouter", "openrouter-connected", "grok", "minimax", "demo"]
+VOICE_PROVIDERS = ["elevenlabs", "openai", "google", "openrouter-connected", "minimax", "demo"]
 COMPONENTS = {
     "reader": "Paper reader",
     "planner": "Lesson planner",
@@ -32,6 +33,18 @@ COMPONENTS = {
     "tutor": "Tutor",
     "judge": "Eval judge",
 }
+CAPABILITIES = {
+    "transcription": "Transcription",
+    "illustration": "Illustration",
+    "video": "Video",
+}
+CAPABILITY_MODELS = {
+    "transcription": {"elevenlabs": "scribe_v3", "minimax": minimax.ASR_MODEL},
+    "illustration": {"openai": "gpt-image-1", "minimax": minimax.IMAGE_MODEL},
+    "video": {"minimax": minimax.VIDEO_MODEL},
+}
+DEFAULT_ILLUSTRATION = {"provider": "openai", "model": CAPABILITY_MODELS["illustration"]["openai"]}
+BILLING_LABELS = {"payg": "Pay as you go", "m_plan": "M Plan quota or Credits"}
 ENV = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
@@ -39,6 +52,8 @@ ENV = {
     "openrouter": "OPENROUTER_API_KEY",
     "grok": "XAI_API_KEY",
     "elevenlabs": "ELEVENLABS_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "minimax-m-plan": "MINIMAX_M_PLAN_API_KEY",
 }
 OPENAI_VOICES = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"]
 TIMEOUT = httpx.Timeout(600, connect=20)
@@ -53,11 +68,11 @@ CONNECTED_ERRORS = {
 lesson_routing = ContextVar("lesson_routing", default=None)
 
 
-class ProviderError(Exception):
-    pass
+def billing_options(kind):
+    return ("payg",) if kind == "video" else ("payg", "m_plan")
 
 
-async def key_for(provider, account=None):
+async def key_for(provider, account=None, *, billing=None):
     if provider == "demo":
         return "demo"
     if provider in connections.PROVIDERS:
@@ -65,9 +80,16 @@ async def key_for(provider, account=None):
             return await connections.credential(provider, account)
         except connections.ConnectionError as exc:
             raise ProviderError(str(exc)) from None
-    k = os.environ.get(ENV[provider]) or (await db.get_setting("keys", {})).get(provider)
+    credential = provider
+    if provider == "minimax":
+        if billing not in BILLING_LABELS:
+            raise ProviderError("Choose MiniMax billing on the Models page.")
+        if billing == "m_plan":
+            credential = "minimax-m-plan"
+    k = os.environ.get(ENV[credential]) or (await db.get_setting("keys", {})).get(credential)
     if not k:
-        raise ProviderError(f"No API key saved for {provider}. Add one on the Models page.")
+        label = f"MiniMax ({BILLING_LABELS[billing]})" if provider == "minimax" else provider
+        raise ProviderError(f"No API key saved for {label}. Add one on the Models page.")
     return k
 
 
@@ -76,8 +98,8 @@ async def component(name):
     if routing is not None and name in routing:
         return routing[name]
     cfg = _component(await db.get_setting("components", {}), name)
-    if routing is not None and cfg["provider"] in connections.PROVIDERS:
-        raise ProviderError("This lesson has no saved account selection. Retry with current model settings to use a connected account.")
+    if routing is not None and (cfg["provider"] in connections.PROVIDERS or cfg["provider"] == "minimax"):
+        raise ProviderError("This lesson has no saved provider route. Retry with current model settings to use this provider.")
     return cfg
 
 
@@ -90,23 +112,74 @@ def _component(settings, name):
     return cfg
 
 
-async def snapshot():
+def settings_route(name, cfg):
+    kind = name if name in CAPABILITIES or name == "voice" else "text"
+    allowed = CAPABILITY_MODELS.get(kind, VOICE_PROVIDERS if kind == "voice" else TEXT_PROVIDERS)
+    provider, model = cfg.get("provider"), cfg.get("model", "").strip()
+    if name not in COMPONENTS and name not in CAPABILITIES or provider not in allowed:
+        raise ProviderError(f"Unknown component or provider: {name}")
+    if (kind in CAPABILITIES and model != allowed[provider]
+            or kind == "text" and provider == "minimax" and model not in minimax.TEXT_MODELS):
+        raise ProviderError(f"Choose a supported model for {name}.")
+    route = {"provider": provider, "model": model}
+    if provider == "minimax":
+        billing = cfg.get("billing")
+        if billing not in billing_options(kind):
+            raise ProviderError(f"Choose valid MiniMax billing for {name}.")
+        route["billing"] = billing
+    return route
+
+
+async def capability(name):
+    routing = lesson_routing.get()
+    if routing is not None and name == "illustration":
+        return routing.get(name, DEFAULT_ILLUSTRATION)
+    cfg = (await db.get_setting("components", {})).get(name)
+    if cfg is None and name == "illustration":
+        return DEFAULT_ILLUSTRATION
+    if not cfg:
+        raise ProviderError(f"Choose a provider for {CAPABILITIES[name]} on the Models page.")
+    return settings_route(name, cfg)
+
+
+async def route_key(cfg):
+    if cfg["provider"] == "minimax":
+        return await key_for("minimax", billing=cfg.get("billing"))
+    return await key_for(cfg["provider"], cfg.get("account"))
+
+
+async def transcribe(cfg, audio):
+    key = await route_key(cfg)
+    adapter = minimax if cfg["provider"] == "minimax" else elevenlabs
+    text = await adapter.transcribe(key, audio)
+    if not isinstance(text, str) or not text.strip():
+        raise ProviderError("No speech was transcribed. Try a clear recording with audible speech.")
+    return text.strip()
+
+
+async def snapshot(generate_images=False):
     settings = await db.get_setting("components", {})
     routing = {}
     accounts = {}
     for name in COMPONENTS:
         cfg = _component(settings, name)
         provider = cfg["provider"]
-        if provider not in accounts:
+        billing = cfg.get("billing")
+        identity = provider, billing
+        if identity not in accounts:
             try:
                 account = connections.selected_account(provider) if provider in connections.PROVIDERS else None
             except connections.ConnectionError as exc:
                 raise ProviderError(str(exc)) from None
             if provider in connections.PROVIDERS and account is None:
                 raise ProviderError(f"Connect {CONNECTED_ERRORS[provider][0]} on the Models page.")
-            await key_for(provider, account)
-            accounts[provider] = account
-        routing[name] = {"provider": provider, "model": cfg.get("model", ""), "account": accounts[provider]}
+            await route_key(dict(cfg, account=account))
+            accounts[identity] = account
+        routing[name] = {"provider": provider, "model": cfg.get("model", ""), "account": accounts[identity]}
+        if provider == "minimax":
+            routing[name]["billing"] = billing
+    if generate_images:
+        routing["illustration"] = await capability("illustration")
     return routing
 
 
@@ -190,11 +263,15 @@ async def _post(provider, url, headers, body, tries=3):
 
 
 async def generate_illustration(concept):
-    key = await key_for("openai")
+    cfg = await capability("illustration")
+    key = await route_key(cfg)
+    prompt = ("Draw a simple conceptual illustration for a lesson. Do not include text, numbers, "
+              "labels or reproductions of published figures. Concept: " + concept)
+    if cfg["provider"] == "minimax":
+        return await minimax.illustration(key, prompt)
     payload = {
         "model": "gpt-image-1", "size": "1024x1024", "quality": "low", "output_format": "jpeg",
-        "prompt": ("Draw a simple conceptual illustration for a lesson. Do not include text, numbers, "
-                   "labels or reproductions of published figures. Concept: " + concept),
+        "prompt": prompt,
     }
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=20)) as client:
@@ -213,9 +290,12 @@ async def complete(comp, task, system, prompt, ctx=None):
     """Run one text-model call for a component. Returns (text, usage)."""
     cfg = await component(comp)
     provider, model = cfg["provider"], cfg.get("model", "")
-    key = await key_for(provider, cfg.get("account"))
+    key = await route_key(cfg)
     t0 = time.monotonic()
     usage = {"component": comp, "task": task, "provider": provider, "model": model}
+    if provider == "minimax":
+        text, counts = await minimax.complete(key, model, system, prompt)
+        return text, dict(usage, **counts, seconds=round(time.monotonic() - t0, 2))
     if provider == "demo":
         text, tin, tout = mock.text(task, ctx or {}), 0, 0
     elif provider == "anthropic":
@@ -326,7 +406,7 @@ def _join_mp3(parts):
             )
             return (folder / "joined.mp3").read_bytes()
     except (OSError, subprocess.SubprocessError):
-        raise ProviderError("Could not join OpenRouter narration. Check that FFmpeg is installed and retry.") from None
+        raise ProviderError("Could not join narration. Check that FFmpeg is installed and retry.") from None
 
 
 def _chunks(sentences, limit):
@@ -352,6 +432,13 @@ async def _speak_chunk(provider, voice, key, text):
     """Returns (audio bytes, mime, duration, words or None)."""
     if provider == "demo":
         return mock.speech(text)
+    if provider == "minimax":
+        from mutagen import MutagenError
+        audio = await minimax.speech(key, voice, text)
+        try:
+            return audio, "audio/mpeg", _mp3_seconds(audio), None
+        except MutagenError:
+            raise ProviderError("MiniMax did not return playable MP3 narration.") from None
     if provider == "openrouter-connected":
         from mutagen import MutagenError
         r = await _post(provider, f"{OPENROUTER}/audio/speech", {"Authorization": f"Bearer {key}"},
@@ -397,12 +484,15 @@ async def speak(sentences):
     cfg = await component("voice")
     provider, voice = cfg["provider"], cfg.get("model", "")
     account = cfg.get("account")
-    key = await key_for(provider, account)
+    key = await route_key(cfg)
     if provider == "openrouter-connected":
         voices = await _connected_models(provider, "voice", key)
         if voice not in {v["id"] for v in voices}:
             raise ProviderError("Choose a published OpenRouter voice on the Models page.")
-    limit = {"elevenlabs": 2500, "openai": 3500, "google": 600, "openrouter-connected": 5000}.get(provider, 100000)
+    if provider == "minimax" and voice not in {v["id"] for v in await minimax.voices(key)}:
+        raise ProviderError("Choose a published MiniMax system voice on the Models page.")
+    limit = {"elevenlabs": 2500, "openai": 3500, "google": 600, "openrouter-connected": 5000,
+             "minimax": 3000}.get(provider, 100000)
     t0 = time.monotonic()
     parts, words, offset, estimated, mime = [], [], 0.0, False, "audio/mpeg"
     for chunk in _chunks(sentences, limit):
@@ -414,12 +504,19 @@ async def speak(sentences):
         words += [{"w": w["w"], "s": round(w["s"] + offset, 3), "e": round(w["e"] + offset, 3)} for w in ws]
         parts.append(audio)
         offset += dur
-    if provider == "openrouter-connected" and len(parts) > 1:
+    if provider in {"openrouter-connected", "minimax"} and len(parts) > 1:
         data = await asyncio.to_thread(_join_mp3, parts)
+        if provider == "minimax":
+            offset = _mp3_seconds(data)
+            words = estimate_words(" ".join(sentences), offset)
     else:
         data = mock.join_wav(parts) if mime == "audio/wav" else b"".join(parts)
     usage = {"component": "voice", "task": "speak", "provider": provider, "model": voice,
-             "chars": sum(len(s) for s in sentences), "seconds": round(time.monotonic() - t0, 2)}
+             "seconds": round(time.monotonic() - t0, 2)}
+    if provider != "minimax":
+        usage["chars"] = sum(len(s) for s in sentences)
+    else:
+        usage["model"] = minimax.SPEECH_MODEL
     return data, mime, round(offset, 3), words, estimated, usage
 
 
@@ -449,10 +546,17 @@ async def _connected_models(provider, kind, key):
         raise ProviderError(f"Could not load the {CONNECTED_ERRORS[provider][0]} catalog. Try again.") from None
 
 
-async def list_models(provider, kind):
+async def list_models(provider, kind, billing=None):
     """Model ids (text) or voice ids (voice) the saved key can use."""
     if provider == "demo":
         return [{"id": "demo", "name": "Built-in demo (no key, placeholder content)"}]
+    if kind in CAPABILITIES:
+        model = CAPABILITY_MODELS[kind][provider]
+        return [{"id": model, "name": model}]
+    if provider == "minimax":
+        if kind == "text":
+            return [{"id": m, "name": m} for m in minimax.TEXT_MODELS]
+        return await minimax.voices(await key_for(provider, billing=billing))
     key = await key_for(provider)
     if provider in CONNECTED_ERRORS:
         return await _connected_models(provider, kind, key)

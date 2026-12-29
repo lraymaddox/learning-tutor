@@ -30,13 +30,204 @@ async function api(path, opts = {}) {
 }
 const fmt = (t) => Math.floor(t / 60) + ':' + String(Math.floor(t % 60)).padStart(2, '0');
 const msg = (text, ok) => h('div', { class: 'msg' + (ok ? ' ok' : ''), role: 'status' }, text);
+const billingLabels = { payg: 'Pay as you go', m_plan: 'M Plan quota or Credits' };
+const routeLabel = (cfg) => [PROVIDER_LABELS[cfg.provider], cfg.model,
+  billingLabels[cfg.billing] || 'Developer API billing'].join(' · ');
+
+function transcriber(cfg, mode, input, setText) {
+  const note = h('div');
+  let request;
+  const button = h('button', { disabled: true, onclick: async () => {
+    const file = input();
+    if (!cfg || !file) return;
+    const fd = new FormData();
+    fd.append('file', file, file.name || 'question');
+    fd.append('mode', mode);
+    fd.append('provider', cfg.provider);
+    if (cfg.billing) fd.append('billing', cfg.billing);
+    const current = new AbortController();
+    request = current;
+    refresh(); note.replaceChildren(msg('Transcribing…', true));
+    try {
+      const { text } = await api('/transcribe', { method: 'POST', body: fd, signal: current.signal });
+      if (request === current) { setText(text); note.replaceChildren(msg('Transcript ready. Review and edit it before using it.', true)); }
+    } catch (e) { if (request === current) note.replaceChildren(msg(e.message)); }
+    finally { if (request === current) { request = null; refresh(); } }
+  } }, 'Transcribe');
+  function refresh() { button.disabled = !cfg || !input() || !!request; }
+  function clear() { request?.abort(); request = null; note.replaceChildren(); refresh(); }
+  return {
+    el: h('div', { class: 'media-controls' },
+      h('div', { class: 'muted' }, cfg
+        ? `${routeLabel(cfg)}. Transcribe sends this audio to the provider; its retention terms apply.`
+        : h('a', { href: '#/models' }, 'Choose a transcription provider and billing in Models.')),
+      h('div', { class: 'row' }, button), note),
+    refresh, clear,
+  };
+}
+
+function recordQuestion(cfg, setText) {
+  let recorder, stream, timer, audio, disposed = false;
+  const status = h('div', { class: 'muted', role: 'status' });
+  const box = transcriber(cfg, 'recording', () => audio, (text) => {
+    audio = null; status.textContent = ''; sync(); setText(text);
+  });
+  const record = h('button', { onclick: async () => {
+    audio = null; box.clear(); sync();
+    record.disabled = true;
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) throw new Error();
+      const input = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (disposed) { input.getTracks().forEach((track) => track.stop()); return; }
+      stream = input;
+      const capture = new MediaRecorder(stream);
+      const chunks = [];
+      capture.ondataavailable = ({ data }) => { if (data.size) chunks.push(data); };
+      capture.onstop = () => {
+        if (recorder !== capture) return;
+        release();
+        audio = new Blob(chunks, { type: capture.mimeType });
+        status.textContent = audio.size ? 'Recording ready. Transcribe or discard it.' : 'No audio was recorded.';
+        if (!audio.size) audio = null;
+        sync();
+      };
+      capture.onerror = () => {
+        release(); status.textContent = 'Recording failed. You can still type your question.'; sync();
+      };
+      capture.start();
+      recorder = capture;
+      timer = setTimeout(() => { if (capture.state === 'recording') capture.stop(); }, 59000);
+      status.textContent = 'Recording… Up to 60 seconds.'; sync();
+    } catch {
+      release(); sync();
+      status.textContent = 'Microphone access is unavailable. You can still type your question.';
+    }
+  } }, 'Record question');
+  const stop = h('button', { onclick: () => { if (recorder?.state === 'recording') recorder.stop(); } }, 'Stop recording');
+  const clear = h('button', { onclick: () => { release(); audio = null; status.textContent = ''; box.clear(); sync(); } }, 'Discard recording');
+  function release() {
+    clearTimeout(timer);
+    const capture = recorder;
+    recorder = null;
+    if (capture?.state === 'recording') capture.stop();
+    stream?.getTracks().forEach((track) => track.stop());
+    stream = null;
+  }
+  function sync() {
+    record.disabled = !cfg || !!recorder;
+    stop.disabled = !recorder;
+    clear.disabled = !recorder && !audio;
+    box.refresh();
+  }
+  sync();
+  return {
+    el: h('div', { class: 'media-controls' }, h('div', { class: 'row' }, record, stop, clear), status, box.el),
+    dispose() { disposed = true; release(); audio = null; box.clear(); },
+  };
+}
+
+function lessonClip(L, audio, currentSection, cfg) {
+  const path = `/lessons/${L.id}/clip`;
+  const content = h('div', { class: 'media-controls' });
+  const panel = h('details', { class: 'card clip-panel' }, h('summary', {}, 'Optional video clip'), content);
+  const video = h('video', { controls: true, preload: 'metadata', playsInline: true,
+    'aria-label': 'Generated lesson clip', onplay: () => audio.pause() });
+  let job, timer, stopped = false, busy = false, problem = '';
+  const pending = () => ['submitting', 'processing'].includes(job?.status);
+  function render() {
+    if (stopped || !panel.open) return;
+    if (job?.status === 'ready') {
+      if (!video.src) video.src = '/api' + path + '/video';
+      if (!content.contains(video)) content.replaceChildren(
+        h('div', { class: 'muted' }, `AI-generated clip · ${L.sections[job.section].title}`), video);
+      return;
+    }
+    const available = job && ['not_requested', 'failed'].includes(job.status);
+    const section = currentSection();
+    const button = available && cfg ? h('button', { class: 'primary', disabled: busy, onclick: async () => {
+      busy = true; problem = ''; render();
+      try {
+        await api(path, { method: 'POST', json: { ...cfg, section, retry: job.status === 'failed' } });
+        job = { status: 'submitting', routing: cfg, section };
+      } catch (e) { problem = e.message; }
+      finally { busy = false; render(); if (pending()) refresh(); }
+    } }, job.status === 'failed' ? 'Retry clip for selected section' : 'Generate clip for selected section') : null;
+    const route = pending() ? job.routing : cfg;
+    content.replaceChildren(...[
+      route ? h('div', { class: 'muted' }, `${routeLabel(route)}. Six seconds, 768p. The section title and narration go to MiniMax.`) : null,
+      pending() ? msg(`Generating a clip for ${L.sections[job.section].title}. Lesson playback is still available.`, true) : null,
+      job?.error ? msg(job.error) : null, problem ? msg(problem) : null,
+      available && cfg ? h('div', {}, 'Selected section: ', L.sections[section].title) : null,
+      available && !cfg ? h('a', { href: '#/models' }, 'Choose MiniMax video and pay-as-you-go billing in Models.') : null,
+      button].filter(Boolean));
+  }
+  async function refresh() {
+    clearTimeout(timer);
+    try { job = await api(path); problem = ''; render(); }
+    catch (e) { problem = e.message; render(); }
+    if (!stopped && panel.open && pending()) timer = setTimeout(refresh, 2500);
+  }
+  panel.ontoggle = () => { if (panel.open) refresh(); else { clearTimeout(timer); video.pause(); } };
+  return { panel, render, pause: () => video.pause(), dispose() {
+    stopped = true; clearTimeout(timer); video.pause(); video.removeAttribute('src'); video.load();
+  } };
+}
+
+function uploadTranscript(cfg, forLesson) {
+  const input = h('input', { type: 'file', accept: '.mp3,.wav,.m4a,.ogg' });
+  const text = h('textarea', { rows: 5, spellcheck: false, disabled: true });
+  const exports = h('div', { class: 'row' });
+  const copyNote = h('div');
+  const transcription = transcriber(cfg, 'upload', () => input.files[0], (value) => {
+    text.value = value; text.disabled = false; exports.hidden = false; text.focus();
+  });
+  input.onchange = () => { text.value = ''; text.disabled = true; exports.hidden = true; copyNote.replaceChildren(); transcription.clear(); };
+  const download = h('button', { onclick: () => {
+    if (!text.value.trim()) return;
+    const url = URL.createObjectURL(new Blob([text.value], { type: 'text/plain;charset=utf-8' }));
+    h('a', { href: url, download: 'transcript.txt' }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } }, 'Download .txt');
+  if (!forLesson) exports.append(h('button', { onclick: async () => {
+    try { await navigator.clipboard.writeText(text.value); copyNote.replaceChildren(msg('Transcript copied.', true)); }
+    catch { text.select(); copyNote.replaceChildren(msg('Copy the selected text with your keyboard.')); }
+  } }, 'Copy'), download);
+  exports.hidden = true;
+  return {
+    el: h('div', { class: 'media-controls' }, h('label', {}, 'Upload audio (MP3, WAV, M4A, Ogg)', input),
+      h('p', { class: 'muted' }, 'Up to 8 minutes and 25 MiB. Raw audio is not stored with a lesson.'), transcription.el,
+      h('label', {}, forLesson ? 'Review transcript for lesson source' : 'Editable transcript', text), exports, copyNote),
+    text, dispose: transcription.clear,
+  };
+}
 
 // ------------------------------------------------------------------ home
 async function home() {
+  const initialHash = location.hash;
   const note = h('div');
   const file = h('input', { type: 'file', accept: 'application/pdf' });
   const url = h('input', { type: 'url', placeholder: 'https://arxiv.org/abs/…' });
   const sel = (opts) => h('select', {}, opts.map(([v, t, d]) => h('option', { value: v, selected: d }, t)));
+  const S = await api('/settings');
+  if (location.hash !== initialHash) return;
+  if (location.hash === '#/transcribe') {
+    const standalone = uploadTranscript(S.components.transcription, false);
+    view.replaceChildren(h('div', { class: 'narrow' }, h('h1', {}, 'Transcribe an audio file'),
+      h('div', { class: 'card' }, h('div', { class: 'muted' }, 'No lesson or transcript history is created.'), standalone.el)));
+    cleanup = standalone.dispose;
+    return;
+  }
+  const audioSource = uploadTranscript(S.components.transcription, true);
+  const source = sel([['pdf', 'Research paper (PDF)'], ['audio', 'Audio recording']]);
+  const pdfFields = h('div', {}, h('div', { class: 'grid' },
+    h('label', {}, 'Upload a PDF', file), h('label', {}, 'Or paste a link (arXiv or direct PDF)', url)));
+  audioSource.el.hidden = true;
+  source.onchange = () => {
+    const wantsAudio = source.value === 'audio';
+    pdfFields.hidden = wantsAudio; audioSource.el.hidden = !wantsAudio;
+    if (!wantsAudio) audioSource.dispose();
+  };
+  const illustration = S.components.illustration;
   const audience = sel([['beginner', 'Curious beginner'], ['undergrad', 'Undergraduate in the field', true],
     ['researcher', 'Researcher in another field'], ['expert', 'Expert, just the contributions']]);
   const length = sel([['short', 'Short overview (about 5 min)'], ['standard', 'Standard (about 15 min)', true],
@@ -46,29 +237,41 @@ async function home() {
   const generate = h('input', { type: 'checkbox', 'aria-describedby': 'image-generation-note' });
   const go = h('button', { class: 'primary', onclick: async () => {
     const fd = new FormData();
-    if (file.files[0]) fd.append('file', file.files[0]);
-    fd.append('url', url.value); fd.append('audience', audience.value); fd.append('length', length.value);
+    if (source.value === 'audio') {
+      if (audioSource.text.disabled || !audioSource.text.value.trim()) {
+        note.replaceChildren(msg('Transcribe the audio and review the text first.')); return;
+      }
+      fd.append('transcript', audioSource.text.value);
+    } else {
+      if (file.files[0]) fd.append('file', file.files[0]);
+      fd.append('url', url.value);
+    }
+    fd.append('audience', audience.value); fd.append('length', length.value);
     fd.append('board_style', board.value); fd.append('review', review.checked); fd.append('generate_images', generate.checked);
-    go.disabled = true; note.replaceChildren(msg('Reading the PDF…', true));
+    if (generate.checked) {
+      fd.append('illustration_provider', illustration.provider);
+      fd.append('illustration_billing', illustration.billing || '');
+    }
+    go.disabled = true; note.replaceChildren(msg(source.value === 'audio' ? 'Preparing your transcript lesson…' : 'Reading the PDF…', true));
     try { const r = await api('/lessons', { method: 'POST', body: fd }); location.hash = '#/lesson/' + r.id; }
     catch (e) { note.replaceChildren(msg(e.message)); go.disabled = false; }
   } }, 'Generate lesson');
   const list = h('div', { class: 'list' });
   view.replaceChildren(h('div', { class: 'narrow' },
-    h('h1', {}, 'Turn a research paper into a lesson'),
+    h('h1', {}, 'Turn a paper or recording into a lesson'),
     h('div', { class: 'card sample-card' },
       h('div', {}, h('div', { class: 'eyebrow' }, 'Sample lesson'), h('h2', {}, 'How a rain garden slows runoff'),
         h('div', { class: 'muted' }, 'Hear the narration and watch the whiteboard and illustrations. No API keys needed.')),
       h('a', { class: 'sample-link', href: '#/sample' }, 'Open sample lesson')),
     h('div', { class: 'card' },
-      h('h2', {}, 'The paper'),
-      h('div', { class: 'grid' }, h('label', {}, 'Upload a PDF', file), h('label', {}, 'Or paste a link (arXiv or direct PDF)', url)),
+      h('h2', {}, 'Lesson source'),
+      h('label', {}, 'Source type', source), pdfFields, audioSource.el,
       h('h2', {}, 'The lesson'),
       h('div', { class: 'grid' }, h('label', {}, 'Who is it for', audience), h('label', {}, 'Lesson length', length), h('label', {}, 'Board', board)),
       h('div', {}, h('label', { class: 'check' }, review, 'Let me review the plan before audio is made'),
-        h('label', { class: 'check' }, generate, 'Generate illustrations with OpenAI'),
+        h('label', { class: 'check' }, generate, 'Generate AI illustrations'),
         h('div', { class: 'muted', id: 'image-generation-note' },
-          'Optional. Sends an illustration description to OpenAI and may incur charges. PDF figures do not require image generation.')),
+          `Optional. ${routeLabel(illustration)}. Sends an illustration description and may incur charges. PDF figures do not require this setting.`)),
       note, h('div', { class: 'row' }, go, h('a', { href: '#/models' }, 'Choose which model runs each step'))),
     h('div', { class: 'card' }, h('h2', {}, 'Your lessons'), list)));
   async function refresh() {
@@ -77,19 +280,26 @@ async function home() {
       h('a', { class: 'grow', href: '#/lesson/' + r.id }, r.title || 'Untitled'),
       h('span', { class: 'badge ' + r.status }, r.status === 'ready' ? 'Ready' : r.status === 'failed' ? 'Failed' : r.step || 'Queued'),
       h('button', { class: 'quiet', 'aria-label': 'Delete lesson ' + r.title, onclick: async () => {
-        if (confirm('Delete "' + r.title + '" and its audio? This cannot be undone.')) { await api('/lessons/' + r.id, { method: 'DELETE' }); refresh(); }
+        if (confirm('Delete "' + r.title + '" and its local media? This cannot be undone.')) { await api('/lessons/' + r.id, { method: 'DELETE' }); refresh(); }
       } }, 'Delete'))) : [h('div', { class: 'muted' }, 'No lessons yet.')]));
   }
   refresh().catch((e) => list.replaceChildren(msg(e.message)));
   const timer = setInterval(() => refresh().catch(() => {}), 4000);
-  cleanup = () => clearInterval(timer);
+  cleanup = () => { clearInterval(timer); audioSource.dispose(); };
 }
 
 // ------------------------------------------------------------------ lesson (status router)
 async function lesson(id, sub) {
+  const initialHash = location.hash;
   let L;
   try { L = await api('/lessons/' + id); } catch (e) { view.replaceChildren(h('div', { class: 'narrow' }, msg(e.message))); return; }
-  if (L.status === 'ready') return sub === 'report' ? report(L) : player(L);
+  if (location.hash !== initialHash) return;
+  if (L.status === 'ready') {
+    if (sub === 'report') return report(L);
+    const settings = await api('/settings').catch(() => ({ components: {} }));
+    if (location.hash === initialHash) player(L, null, settings.components);
+    return;
+  }
   if (L.status === 'awaiting_review') return planReview(L);
   const box = h('div', { class: 'card' });
   view.replaceChildren(h('div', { class: 'narrow' }, h('h1', {}, L.title || 'New lesson'), box));
@@ -187,7 +397,7 @@ function makeBoard(svg, cues, theme) {
 }
 
 // ------------------------------------------------------------------ player
-function player(L, mediaRoot) {
+function player(L, mediaRoot, settings = {}) {
   const sample = !!mediaRoot;
   const assetUrl = (kind, file) => sample ? `${mediaRoot}/${encodeURIComponent(file)}`
     : `/api/lessons/${L.id}/${kind}/${encodeURIComponent(file)}`;
@@ -196,7 +406,10 @@ function player(L, mediaRoot) {
   secs.forEach((x) => { offsets.push(total); total += x.audio.duration; });
   secs.forEach((x) => { let w = 0; x.sentences.forEach((sn) => { sn.start = (x.audio.words[w] || { s: x.audio.duration }).s; w += sn.text.split(/\s+/).length; }); });
   const st = { sec: -1, theme: L.options.board === 'white' ? 'white' : 'chalk', full: false, tab: 'transcript', tutor: null, quizDone: new Set(), answers: {} };
+  const source = L.options.source_kind === 'transcript' ? 'transcript' : 'paper';
   const audio = new Audio(); audio.preload = 'auto';
+  const clip = sample ? null : lessonClip(L, audio, () => st.sec, settings.video);
+  let recorder;
   let paint = () => {}, raf = 0, pendingSeek = null;
 
   const svg = s('svg', { viewBox: '0 0 800 520', role: 'img', 'aria-label': 'Lesson board' });
@@ -244,7 +457,7 @@ function player(L, mediaRoot) {
     title.textContent = (i + 1) + '. ' + secs[i].title;
     figure.hidden = !secs[i].images?.length;
     activeImage = null;
-    rebuildBoard(); renderOutline(); renderPane(); renderWarn();
+    rebuildBoard(); renderOutline(); renderPane(); renderWarn(); clip?.render();
   }
   function seek(t) {
     t = Math.max(0, Math.min(total - 0.05, t));
@@ -263,6 +476,7 @@ function player(L, mediaRoot) {
     if (st.sec + 1 < secs.length) loadSection(st.sec + 1, 0, true);
   };
   audio.onplay = audio.onpause = () => {
+    if (!audio.paused) clip?.pause();
     playBtn.setAttribute('aria-label', audio.paused ? 'Play narration' : 'Pause narration');
     playBtn.textContent = audio.paused ? '▶' : '❚❚';
   };
@@ -300,6 +514,7 @@ function player(L, mediaRoot) {
   }
   function setTab(t) { st.tab = t; renderPane(); }
   function renderPane() {
+    recorder?.dispose(); recorder = null;
     [...tabs.children].forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === st.tab)));
     lastLine = -1;
     if (st.tab === 'transcript') {
@@ -312,7 +527,7 @@ function player(L, mediaRoot) {
         ...(qs.length ? qs.map(({ q, i }) => {
           const picked = st.answers[i];
           return h('div', { style: 'display:flex;flex-direction:column;gap:8px' }, h('strong', {}, q.question),
-            q.flagged ? msg('This question could not be verified against the paper.') : null,
+            q.flagged ? msg(`This question could not be verified against the ${source}.`) : null,
             q.options.map((o, k) => h('button', { class: 'opt' + (picked == null ? '' : k === q.correct ? ' right' : k === picked ? ' wrong' : ''),
               onclick: () => { st.answers[i] = k; renderPane(); } }, o)),
             picked != null ? h('div', { class: 'bubble' }, (picked === q.correct ? 'Correct. ' : 'Not quite. ') + q.explain) : null);
@@ -321,21 +536,25 @@ function player(L, mediaRoot) {
     } else {
       const thread = h('div', { style: 'display:flex;flex-direction:column;gap:10px' });
       const q = h('textarea', { rows: 3, placeholder: 'Pauses the lesson while you ask' });
+      recorder = recordQuestion(settings.transcription, (text) => {
+        q.value = q.value.trim() ? q.value.trimEnd() + '\n' + text : text; q.focus();
+      });
       const draw = h('input', { type: 'checkbox', checked: true });
       const send = h('button', { class: 'primary', onclick: async () => {
         const text = q.value.trim(); if (!text) return;
         audio.pause(); send.disabled = true; thread.append(h('div', { class: 'bubble me' }, text)); q.value = '';
-        const wait = h('div', { class: 'muted', role: 'status' }, 'Reading the paper…'); thread.append(wait);
+        const wait = h('div', { class: 'muted', role: 'status' }, `Reading the ${source}…`); thread.append(wait);
         try {
           const a = await api('/lessons/' + L.id + '/ask', { method: 'POST', json: { question: text, draw: draw.checked } });
           wait.replaceWith(h('div', { class: 'bubble' }, a.answer,
-            a.quote ? h('blockquote', { class: 'quote' }, (a.grounded ? 'From the paper: ' : 'Quote not found in the paper, treat with care: ') + '“' + a.quote + '”') : h('div', { class: 'quote' }, 'No supporting passage was cited.'),
+            a.quote ? h('blockquote', { class: 'quote' }, (a.grounded ? `From the ${source}: ` : `Quote not found in the ${source}, treat with care: `) + '“' + a.quote + '”') : h('div', { class: 'quote' }, 'No supporting passage was cited.'),
             a.elements.length ? h('button', { onclick: () => { st.tutor = a.elements; rebuildBoard(); } }, 'Show drawing on the board') : null));
           if (a.elements.length) { st.tutor = a.elements; rebuildBoard(); }
         } catch (e) { wait.replaceWith(msg(e.message)); }
         send.disabled = false;
       } }, 'Ask');
-      pane.replaceChildren(thread, h('label', {}, 'Ask about this paper', q), h('label', { class: 'check' }, draw, 'Draw the answer on the board'),
+      pane.replaceChildren(thread, h('label', {}, `Ask about this ${source}`, q), recorder.el,
+        h('label', { class: 'check' }, draw, 'Draw the answer on the board'),
         h('div', { class: 'muted' }, 'Questions use the current tutor and board model settings. Their usage or charges apply.'),
         h('div', { class: 'row' }, send, h('button', { onclick: () => { st.tutor = null; rebuildBoard(); } }, 'Back to lesson board')));
     }
@@ -344,6 +563,7 @@ function player(L, mediaRoot) {
   view.replaceChildren(h('div', { class: 'player' },
     h('aside', { class: 'card' }, sample ? h('div', { class: 'eyebrow' }, 'Sample lesson') : null,
       h('h2', {}, 'Lesson plan'), h('div', { class: 'muted' }, L.title),
+      !sample ? h('div', { class: 'eyebrow' }, source === 'transcript' ? 'Source: Audio transcript' : 'Source: PDF') : null,
       h('div', { class: 'eyebrow' }, 'You will be able to'), h('ul', { style: 'margin:0;padding-left:18px;font-size:14px' }, L.plan.objectives.map((o) => h('li', {}, o))),
       h('div', { class: 'eyebrow' }, 'Sections'), outline, sample
         ? h('a', { href: `${SAMPLE_ROOT}/source.pdf` }, 'Read the sample source PDF')
@@ -352,10 +572,10 @@ function player(L, mediaRoot) {
       h('div', { class: 'row', style: 'justify-content:space-between' }, title, h('div', { class: 'row' },
         seg('Board surface', [['Chalkboard', () => st.theme === 'chalk', () => { st.theme = 'chalk'; rebuildBoard(); }], ['Whiteboard', () => st.theme === 'white', () => { st.theme = 'white'; rebuildBoard(); }]]),
         seg('Board mode', [['Draw along', () => !st.full, () => { st.full = false; }], ['Full board', () => st.full, () => { st.full = true; }]]))),
-      boardMedia, h('div', { class: 'bar' }, playBtn, clock, scrub, speed), imageNotice, warn),
+      boardMedia, h('div', { class: 'bar' }, playBtn, clock, scrub, speed), clip?.panel, imageNotice, warn),
     h('aside', { class: 'card side' }, tabs, pane)));
   loadSection(0, 0, false); audio.onpause(); loop();
-  cleanup = () => { cancelAnimationFrame(raf); audio.pause(); audio.src = ''; };
+  cleanup = () => { recorder?.dispose(); clip?.dispose(); cancelAnimationFrame(raf); audio.pause(); audio.src = ''; };
 }
 
 // ------------------------------------------------------------------ report
@@ -374,7 +594,7 @@ async function report(L) {
       h('div', { class: 'muted' }, 'Redo rounds used: ' + Object.entries(R.redos).map(([k, v]) => k + ' ' + v).join(', ') + '. Cost is shown only where the provider returns it.'),
       h('div', { class: 'scroll' }, h('table', {},
         h('thead', {}, h('tr', {}, ['Component', 'Provider', 'Model', 'Calls', 'Tokens in', 'Tokens out', 'Characters', 'Seconds', 'Cost'].map((t) => h('th', {}, t)))),
-        h('tbody', {}, R.usage.map((u) => h('tr', {}, [u.component, u.provider, u.model, u.calls, u.in_tokens, u.out_tokens, u.chars || '', u.seconds.toFixed(1), u.cost_usd == null ? 'not reported' : '$' + u.cost_usd.toFixed(4)].map((v) => h('td', {}, String(v)))))))))));
+        h('tbody', {}, R.usage.map((u) => h('tr', {}, [u.component, u.provider, u.model, u.calls, u.in_tokens ?? '', u.out_tokens ?? '', u.chars ?? '', u.seconds.toFixed(1), u.cost_usd == null ? 'not reported' : '$' + u.cost_usd.toFixed(4)].map((v) => h('td', {}, String(v)))))))))));
 }
 
 // ------------------------------------------------------------------ models
@@ -384,6 +604,7 @@ const PROVIDER_LABELS = {
   openrouter: 'OpenRouter (manual API key)', 'openrouter-connected': 'Connected OpenRouter (OpenRouter credits)',
   chatgpt: 'Using ChatGPT plan (plan usage or credits)', grok: 'Direct Grok (developer API billing)',
   elevenlabs: 'ElevenLabs (API key)', demo: 'Demo (no key)',
+  minimax: 'MiniMax',
 };
 const CONNECTION_RESULTS = {
   connected: 'Connection ready. Your model selections and saved API keys were not changed.',
@@ -446,32 +667,47 @@ async function models(result) {
   const note = h('div');
   const panel = h('div', { class: 'card' }, h('h2', {}, 'Connected accounts'));
   const rows = Object.entries(S.labels).map(([id, label]) => {
-    const voice = id === 'voice', cfg = S.components[id] || {};
+    const voice = id === 'voice', cfg = S.components[id] || {}, fixed = S.capability_models[id];
     const list = h('datalist', { id: 'dl-' + id });
-    const prov = h('select', {}, h('option', { value: '' }, 'Choose…'), (voice ? S.voice_providers : S.text_providers).map((p) => h('option', { value: p, selected: cfg.provider === p }, PROVIDER_LABELS[p] || p)));
-    const model = h('input', { type: 'text', value: cfg.model || '', placeholder: voice ? 'Voice id' : 'Model id' });
+    const choices = fixed ? Object.keys(fixed) : voice ? S.voice_providers : S.text_providers;
+    const prov = h('select', {}, h('option', { value: '' }, 'Choose…'), choices.map((p) => h('option', { value: p, selected: cfg.provider === p }, PROVIDER_LABELS[p] || p)));
+    const model = h('input', { type: 'text', value: cfg.model || '', readOnly: !!fixed, placeholder: voice ? 'Voice id' : 'Model id' });
     model.setAttribute('list', 'dl-' + id);
+    const billing = h('select', {}, h('option', { value: '' }, 'Choose billing…'),
+      Object.entries(S.billing_labels).filter(([value]) => id !== 'video' || value === 'payg')
+        .map(([value, label]) => h('option', { value, selected: cfg.billing === value }, label)));
+    const billingField = h('label', {}, 'MiniMax billing', billing);
     const hint = h('div', { class: 'muted' });
     let request = 0;
     const load = async () => {
       const version = ++request;
       list.replaceChildren(); hint.textContent = '';
+      billingField.hidden = prov.value !== 'minimax';
+      if (fixed) { model.value = fixed[prov.value] || ''; return; }
       if (!prov.value) return;
       if (prov.value === 'demo') { model.value = 'demo'; return; }
       try {
-        const ms = await api('/models/' + prov.value + '?kind=' + (voice ? 'voice' : 'text'));
+        const ms = await api('/models/' + prov.value + '?kind=' + (voice ? 'voice' : 'text') + '&billing=' + billing.value);
         if (version !== request) return;
         list.replaceChildren(...ms.map((m) => h('option', { value: m.id }, m.name)));
         hint.textContent = ms.length + ' available. Start typing to pick one.';
       } catch (e) { if (version === request) hint.textContent = e.message; }
     };
-    prov.onchange = () => { model.value = ''; load(); };
+    prov.onchange = () => { model.value = ''; billing.value = ''; load(); };
+    billing.onchange = load;
     load();
-    return { id, prov, model, load, el: h('div', { class: 'comp' }, h('div', {}, h('strong', {}, label), hint), h('label', {}, 'Provider', prov), h('label', {}, voice ? 'Voice' : 'Model', model, list)) };
+    return { id, prov, model, billing, fixed, load, el: h('div', { class: 'comp' },
+      h('div', {}, h('strong', {}, label), hint), h('label', {}, 'Provider', prov),
+      h('label', {}, voice ? 'Voice' : 'Model', model, list), billingField) };
   });
   const keys = Object.entries(S.keys).map(([p, state]) => ({ p, input: h('input', { type: 'password', autocomplete: 'off', placeholder: state === 'env' ? 'Set by environment variable' : state === 'saved' ? 'Saved. Paste to replace' : 'Paste key', disabled: state === 'env' }) }));
   const save = async () => {
-    const components = {}; rows.forEach((r) => { if (r.prov.value) components[r.id] = { provider: r.prov.value, model: r.model.value }; });
+    const components = {};
+    rows.forEach((r) => {
+      if (!r.prov.value) return;
+      components[r.id] = { provider: r.prov.value, model: r.model.value };
+      if (r.prov.value === 'minimax') components[r.id].billing = r.billing.value;
+    });
     const ks = {}; keys.forEach((k) => { if (k.input.value.trim()) ks[k.p] = k.input.value; });
     try { await api('/settings', { method: 'PUT', json: { components, keys: ks } }); route(); }
     catch (e) { note.replaceChildren(msg(e.message)); }
@@ -481,12 +717,13 @@ async function models(result) {
     result ? msg(result, result === CONNECTION_RESULTS.connected) : null,
     panel,
     h('div', { class: 'card' }, h('h2', {}, 'API keys'), h('div', { class: 'muted' }, 'Keys are stored in the app database on the server and are never sent back to the browser.'),
-      h('div', { class: 'grid' }, keys.map((k) => h('label', {}, k.p, k.input)))),
+      h('div', { class: 'grid' }, keys.map((k) => h('label', {},
+        ({ minimax: 'MiniMax · Pay as you go', 'minimax-m-plan': 'MiniMax · M Plan or Credits' })[k.p] || k.p, k.input)))),
     h('div', { class: 'card' }, h('h2', {}, 'Components'), rows.map((r) => r.el),
       h('div', { class: 'muted' }, 'Voices that return no word timestamps still work; timing is then estimated and the lesson is flagged.')),
     note,
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: save }, 'Save'),
-      h('button', { onclick: () => { rows.forEach((r) => { r.prov.value = 'demo'; r.model.value = 'demo'; }); save(); } }, 'Use the demo provider for everything'),
+      h('button', { onclick: () => { rows.filter((r) => !r.fixed).forEach((r) => { r.prov.value = 'demo'; r.model.value = 'demo'; }); save(); } }, 'Use demo for lesson components'),
       h('span', { class: 'muted' }, 'The demo provider needs no keys and produces placeholder lessons with silent audio.'))));
   renderConnections(panel, () => rows.forEach((row) => row.load()))
     .catch((e) => panel.append(msg(e.message)));
@@ -498,7 +735,8 @@ function route() {
   const parts = location.hash.replace(/^#\/?/, '').split('/');
   const result = parts[0] === 'models' && Object.hasOwn(CONNECTION_RESULTS, parts[2]) ? CONNECTION_RESULTS[parts[2]] : null;
   if (parts[0] === 'models' && parts.length > 1) history.replaceState(null, '', '/#/models');
-  document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === (parts[0] === 'models' ? 'models' : 'home')));
+  document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav ===
+    (['models', 'transcribe'].includes(parts[0]) ? parts[0] : 'home')));
   const run = parts[0] === 'lesson' && parts[1] ? lesson(parts[1], parts[2])
     : parts[0] === 'sample' ? sampleLesson() : parts[0] === 'models' ? models(result) : home();
   Promise.resolve(run).catch((e) => view.replaceChildren(h('div', { class: 'narrow' }, msg(e.message))));

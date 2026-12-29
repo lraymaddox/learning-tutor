@@ -84,3 +84,9 @@ th{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05
 .comp>div:first-child{flex:2 1 220px}
 .comp label{flex:1 1 180px}
 .pane>*{flex:none}.line{min-height:0;height:auto}
+.media-controls{display:flex;flex-direction:column;gap:10px}
+.media-controls p{margin:0}
+.media-controls[hidden],.row[hidden],.comp label[hidden]{display:none}
+.clip-panel summary{cursor:pointer;font-weight:600}
+.clip-panel[open] summary{margin-bottom:14px}
+.clip-panel video{width:100%;max-height:360px;background:#111;border-radius:8px}
