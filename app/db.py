@@ -29,6 +29,14 @@ CREATE TABLE IF NOT EXISTS eval_checks (
   section int,
   evidence text NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS lesson_clips (
+  lesson_id uuid PRIMARY KEY REFERENCES lessons(id) ON DELETE CASCADE,
+  section integer NOT NULL,
+  routing jsonb NOT NULL,
+  status text NOT NULL,
+  task_id text,
+  error text
+);
 """
 
 pool: AsyncConnectionPool | None = None

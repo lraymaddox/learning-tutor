@@ -114,6 +114,11 @@ def test_image_provider_decodes_success_and_does_not_retry_uncertain_failures(mo
                         lambda **options: client_type(transport=httpx.MockTransport(respond), **options))
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
+    async def get_setting(_, default):
+        return default
+
+    monkeypatch.setattr(db, "get_setting", get_setting)
+
     async def exercise():
         assert await providers.generate_illustration("A sponge") == image
         with pytest.raises(providers.ProviderError):
@@ -123,3 +128,41 @@ def test_image_provider_decodes_success_and_does_not_retry_uncertain_failures(mo
     assert len(requests) == 2
     assert requests[0].url == "https://api.openai.com/v1/images/generations"
     assert json.loads(requests[0].content)["model"] == "gpt-image-1"
+
+
+def test_lesson_keeps_playable_narration_and_board_after_illustration_failure(monkeypatch, tmp_path):
+    lesson_id = uuid4()
+    requests = []
+    row = {
+        "id": lesson_id, "status": "queued",
+        "options": {"length": "short", "audience": "beginner", "generate_images": True, "source_kind": "transcript"},
+        "paper_text": "Mangrove roots trap sediment and slow the motion of incoming waves.",
+        "state": {"source_images": [], "routing": {name: {"provider": "demo"} for name in providers.COMPONENTS}},
+    }
+
+    async def read(*_):
+        return row
+
+    async def save(_, **changes):
+        row.update(changes)
+
+    async def write(*_):
+        pass
+
+    async def fail(concept):
+        requests.append(concept)
+        raise providers.ProviderError("Illustration service is unavailable.")
+
+    monkeypatch.setattr(agents, "DATA", tmp_path)
+    monkeypatch.setattr(db, "one", read)
+    monkeypatch.setattr(db, "save_lesson", save)
+    monkeypatch.setattr(db, "q", write)
+    monkeypatch.setattr(agents.evals, "write_report", write)
+    monkeypatch.setattr(providers, "generate_illustration", fail)
+    asyncio.run(agents.Orchestrator(lesson_id).run())
+    assert row["status"] == "ready", row.get("error")
+    assert len(requests) == 3
+    assert any("Illustration service is unavailable" in flag["text"] for flag in row["state"]["flags"])
+    for section in row["state"]["sections"]:
+        assert section["cues"] and section["audio"]["duration"] > 0 and section["images"] == []
+        assert (tmp_path / "audio" / str(lesson_id) / section["audio"]["file"]).is_file()

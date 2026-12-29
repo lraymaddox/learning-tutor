@@ -29,8 +29,7 @@ TUTOR_QUESTIONS = [
 
 class Judge(Agent):
     component = "judge"
-    role = ("You are a strict reviewer checking a lesson against the research paper it teaches. You judge only "
-            "against the paper text you are given, and you quote it.")
+    role = "You are a strict reviewer. Check the lesson against the given source text and quote it."
 
     async def _issues(self, task, prompt, ctx, key, count):
         r = await self.ask(task, prompt, ctx)
@@ -48,13 +47,13 @@ class Judge(Agent):
         ss = section["sentences"]
         listing = "\n".join(f"{i + 1}. {s['text']}" + (f"  [board: {s['cue']}]" if s["cue"] else "") for i, s in enumerate(ss))
         return await self._issues("judge_script", (
-            "Check every factual claim, number and equation in this narration (and its board cues) against the paper.\n"
-            "A sentence is fine if the paper supports it, or if it is a clearly signalled simplification or analogy "
-            "that does not contradict the paper, or if it makes no factual claim.\n"
+            f"Check every factual claim, number and equation in this narration (and its board cues) against the {self.source}.\n"
+            f"A sentence is fine if the {self.source} supports it, or if it is a clearly signalled simplification or analogy "
+            f"that does not contradict the {self.source}, or if it makes no factual claim.\n"
             "Return JSON {\"issues\": [{\"sentence\": int, \"verdict\": \"unsupported\" | \"contradicted\", \"reason\": "
-            "str}]} listing only the sentences that fail. For 'contradicted', quote the paper passage in the reason. "
-            "Return an empty list if everything passes.\n\n<narration>\n" + listing + "\n</narration>\n\n<paper>\n"
-            + paper + "\n</paper>"), {"paper": paper}, "sentence", len(ss))
+            f"str}}]}} listing only the sentences that fail. For 'contradicted', quote the {self.source} passage in the reason. "
+            "Return an empty list if everything passes.\n\n<narration>\n" + listing + "\n</narration>\n\n<source>\n"
+            + paper + "\n</source>"), {"paper": paper}, "sentence", len(ss))
 
     async def quiz(self, quiz, state, paper):
         qs = quiz["questions"]
@@ -62,11 +61,11 @@ class Judge(Agent):
                             f"   other options: {[o for j, o in enumerate(q['options']) if j != int(q['correct'])]}"
                             for i, q in enumerate(qs))
         return await self._issues("judge_quiz", (
-            "Check each quiz question against the paper. A question fails if the option marked correct is not true "
-            "according to the paper, or if another option is also correct.\n"
+            f"Check each quiz question against the {self.source}. A question fails if the option marked correct is not true "
+            f"according to the {self.source}, or if another option is also correct.\n"
             "Return JSON {\"issues\": [{\"question\": int, \"verdict\": \"unsupported\" | \"contradicted\", \"reason\": "
             "str}]} listing only failing questions; empty list if all pass.\n\n<quiz>\n" + listing
-            + "\n</quiz>\n\n<paper>\n" + paper + "\n</paper>"), {"paper": paper}, "question", len(qs))
+            + "\n</quiz>\n\n<source>\n" + paper + "\n</source>"), {"paper": paper}, "question", len(qs))
 
     async def teach(self, state, opts, quiz):
         from .agents import AUDIENCES
@@ -98,20 +97,19 @@ class Judge(Agent):
 
 class Tutor(Agent):
     component = "tutor"
-    role = ("You are a tutor answering a learner's question about one research paper during a lesson. You answer "
-            "only from the paper. If the paper does not answer the question, say so.")
+    role = "You are a tutor. Answer only from the given source. If it does not answer the question, say so."
 
     async def answer(self, paper, question, draw):
         r = await self.ask("tutor", (
             "Answer the learner's question in 2-5 plain sentences.\nReturn JSON {\"answer\": str, \"quote\": str "
-            "(one passage copied word for word from the paper that supports the answer, or \"\" if the paper does not "
+            f"(one passage copied word for word from the {self.source} that supports the answer, or \"\" if the {self.source} does not "
             "cover it), \"elements\": [board elements]}.\n"
             + ("Also draw the answer on an empty 800x520 board with up to 8 elements: {\"t\":\"text\",\"x\",\"y\",\"text\","
                "\"size\",\"color\"}, {\"t\":\"line\"|\"arrow\",\"x1\",\"y1\",\"x2\",\"y2\",\"color\"}, {\"t\":\"rect\",\"x\",\"y\",\"w\",\"h\","
                "\"color\"}, {\"t\":\"circle\",\"cx\",\"cy\",\"r\",\"color\"}; color is ink, hi or cool; text is about 0.55*size "
                "per character wide; keep everything 20 px inside the edges and do not overlap labels.\n"
                if draw else "Return an empty elements list.\n")
-            + "\nQuestion: " + question + "\n\n<paper>\n" + paper + "\n</paper>"), {"paper": paper})
+            + "\nQuestion: " + question + "\n\n<source>\n" + paper + "\n</source>"), {"paper": paper})
         quote = str(r.get("quote") or "")
         els = r.get("elements") if draw and isinstance(r.get("elements"), list) else []
         if board.board_problems([els]) if els else False:
@@ -129,20 +127,21 @@ async def write_report(lesson_id, state, opts, paper, tutor_rows=None):
         rows.append((lesson_id, gate, name, bool(passed), score, section, str(evidence)[:1000]))
 
     secs = state["sections"]
+    source = "transcript" if opts.get("source_kind") == "transcript" else "paper"
     for i, s in enumerate(secs):
         issues = s.get("faith_issues", [])
-        add("faithful", "Narration claims are supported by the paper", not issues,
+        add("faithful", f"Narration claims are supported by the {source}", not issues,
             "; ".join(f"sentence {x['sentence']} {x['verdict']}: {x['reason']}" for x in issues) or
             f"{len(s['sentences'])} sentences checked by the judge, none failed", i)
         nums = [p for p in s.get("script_problems", []) if "number" in p]
-        add("faithful", "Numbers match the paper", not nums, "; ".join(nums) or "every number appears in the paper", i)
+        add("faithful", f"Numbers match the {source}", not nums, "; ".join(nums) or f"every number appears in the {source}", i)
         for name, ok, evidence in board.sync_checks(s):
             add("sync", name, ok, evidence, i)
         if s["audio"]["estimated"]:
             add("sync", "Word timestamps came from the voice provider", False,
                 "timing estimated from audio length; cue times are approximate", i)
     qi = state.get("quiz_issues", [])
-    add("faithful", "Quiz answers marked correct are correct per the paper", not qi and bool(state.get("quiz")),
+    add("faithful", f"Quiz answers marked correct are correct per the {source}", not qi and bool(state.get("quiz")),
         "; ".join(f"question {x['question']} {x['verdict']}: {x['reason']}" for x in qi) or f"{len(state.get('quiz', []))} questions checked")
     for row in tutor_rows or []:
         add(*row)
@@ -170,13 +169,14 @@ async def run_full(lesson_id, with_tutor):
     if not row or row["status"] != "ready":
         raise SystemExit("Lesson not found or not finished.")
     state, opts, paper = row["state"], row["options"], row["paper_text"]
-    judge = Judge(lesson_id)
+    kind = opts.get("source_kind", "pdf")
+    judge = Judge(lesson_id, kind)
     for s in state["sections"]:
         s["faith_issues"] = await judge.script(s, paper)
     state["quiz_issues"] = await judge.quiz({"questions": state["quiz"]}, state, paper) if state.get("quiz") else []
     state["teach"] = await judge.teach(state, opts, state.get("quiz") or None)
     tutor_rows = []
-    if with_tutor:
+    if with_tutor and kind == "pdf":
         tutor, good, bad = Tutor(lesson_id), 0, []
         for q in TUTOR_QUESTIONS:
             a = await tutor.answer(paper, q, False)
