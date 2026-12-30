@@ -1,0 +1,5 @@
+.git
+.env
+.mcp-secrets
+.venv
+data

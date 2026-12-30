@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pypdf import PdfWriter
 
-from app import agents, db, main, media, providers
+from app import agents, db, main, mcp_submissions, media, providers
 
 SAMPLE = main.STATIC / "sample"
 
@@ -84,12 +84,12 @@ def test_asset_is_served_only_under_its_lesson_and_removed_on_deletion(monkeypat
     async def one(sql, key):
         return rows.get(key)
 
-    async def delete(sql, key):
+    async def delete(key):
         rows.pop(key)
 
     monkeypatch.setattr(agents, "DATA", tmp_path)
     monkeypatch.setattr(db, "one", one)
-    monkeypatch.setattr(db, "q", delete)
+    monkeypatch.setattr(mcp_submissions, "delete_lesson", delete)
     client = TestClient(main.app, base_url="http://127.0.0.1:8080")
     url = f"/api/lessons/{lesson_id}/images/{name}"
     response = client.get(url)
