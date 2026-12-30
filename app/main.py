@@ -1,5 +1,4 @@
 """HTTP API and static player."""
-import io
 import re
 import shutil
 import uuid
@@ -17,7 +16,9 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import ClientDisconnect
 
-from . import agents, audio_input, clips, connection_api, db, evals, media, providers
+from . import agents, audio_input, clips, connection_api, db, evals, mcp_submissions, media, providers
+from .lesson_sources import AUDIENCES, LENGTHS, MIN_PDF_WORDS, PAPER_LIMIT, pdf_reader
+from .mcp_review import router as mcp_review_router
 
 STATIC = Path(__file__).parent / "static"
 
@@ -25,18 +26,24 @@ STATIC = Path(__file__).parent / "static"
 @asynccontextmanager
 async def lifespan(app):
     await db.init()
-    # Resume anything that was mid-generation when the app last stopped.
-    for row in await db.q("SELECT id FROM lessons WHERE status IN ('queued','running')"):
-        agents.start(row["id"])
-    await clips.resume()
-    yield
-    await clips.shutdown()
-    await db.close()
+    try:
+        # Resume anything that was mid-generation when the app last stopped.
+        for row in await db.q("SELECT id FROM lessons WHERE status IN ('queued','running')"):
+            agents.start(row["id"])
+        await clips.resume()
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(mcp_submissions.maintain)
+            yield
+            tasks.cancel_scope.cancel()
+    finally:
+        await clips.shutdown()
+        await db.close()
 
 
 app = FastAPI(title="Paper to Lesson", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 app.include_router(connection_api.router)
+app.include_router(mcp_review_router)
 
 
 @app.middleware("http")
@@ -51,15 +58,14 @@ async def reject_cross_origin_mutations(request: Request, call_next):
 
 
 def extract_pdf(data):
-    from pypdf import PdfReader
     try:
-        reader = PdfReader(io.BytesIO(data))
+        reader = pdf_reader(data)
         page_text = [p.extract_text() or "" for p in reader.pages]
     except Exception as e:
         raise HTTPException(400, f"Could not read that PDF: {e}")
     page_text = [text.replace("\x00", "") for text in page_text]
     text = "\n\n".join(page_text)
-    if len(text.split()) < 200:
+    if len(text.split()) < MIN_PDF_WORDS:
         raise HTTPException(400, "That PDF has almost no extractable text (it may be scanned images).")
     return text, reader, page_text
 
@@ -86,7 +92,7 @@ async def create_lesson(file: UploadFile | None = File(None), url: str = Form(""
                         length: str = Form("standard"), board_style: str = Form("chalk"), review: bool = Form(True),
                         generate_images: bool = Form(False), transcript: str | None = Form(None),
                         illustration_provider: str = Form("openai"), illustration_billing: str = Form("")):
-    if audience not in agents.AUDIENCES or length not in agents.LENGTHS:
+    if audience not in AUDIENCES or length not in LENGTHS:
         raise HTTPException(400, "Unknown audience or length.")
     has_file = file is not None and bool(file.filename)
     if sum((has_file, bool(url.strip()), transcript is not None)) != 1:
@@ -94,8 +100,8 @@ async def create_lesson(file: UploadFile | None = File(None), url: str = Form(""
     source_kind = "transcript" if transcript is not None else "pdf"
     if transcript is not None:
         transcript = transcript.replace("\0", "").strip()
-        if not transcript or len(transcript) > agents.PAPER_LIMIT:
-            raise HTTPException(400, f"Enter a nonblank transcript of at most {agents.PAPER_LIMIT:,} characters.")
+        if not transcript or len(transcript) > PAPER_LIMIT:
+            raise HTTPException(400, f"Enter a nonblank transcript of at most {PAPER_LIMIT:,} characters.")
     try:
         routing = await providers.snapshot(generate_images)
     except providers.ProviderError as e:
@@ -194,7 +200,7 @@ async def retry(lesson_id: str, use_current_models: bool = False):
 async def delete_lesson(lesson_id: str):
     row = await _lesson(lesson_id)
     await agents.stop(row["id"])
-    await db.q("DELETE FROM lessons WHERE id=%s", row["id"])
+    await mcp_submissions.delete_lesson(row["id"])
     await clips.stop(row["id"])
     for kind in ("audio", "images", "video"):
         folder = agents.DATA / kind / str(row["id"])

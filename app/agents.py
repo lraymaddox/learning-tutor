@@ -16,18 +16,11 @@ from pathlib import Path
 
 from . import board, db, evals, media, providers
 from .core import TEACH_ITEMS, Agent, feedback_block, norm, parse_json  # noqa: F401
+from .lesson_sources import AUDIENCES, LENGTHS, PAPER_LIMIT
 
 REDO_ROUNDS = 2
 WORDS_PER_MIN = 150
 MAX_WORDS_BETWEEN_CUES = 42  # ~17 s at narration pace, inside the 20 s gate
-LENGTHS = {"short": (5, 3), "standard": (15, 5), "deep": (30, 8)}  # minutes, sections
-AUDIENCES = {
-    "beginner": "a curious beginner with no background in the field",
-    "undergrad": "an undergraduate studying the field",
-    "researcher": "a researcher from a different field",
-    "expert": "an expert who only wants the paper's contributions",
-}
-PAPER_LIMIT = 400_000
 DATA = Path(os.environ.get("DATA_DIR", "./data"))
 class LessonPlanner(Agent):
     component = "planner"

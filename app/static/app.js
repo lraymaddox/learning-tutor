@@ -406,7 +406,8 @@ function player(L, mediaRoot, settings = {}) {
   secs.forEach((x) => { offsets.push(total); total += x.audio.duration; });
   secs.forEach((x) => { let w = 0; x.sentences.forEach((sn) => { sn.start = (x.audio.words[w] || { s: x.audio.duration }).s; w += sn.text.split(/\s+/).length; }); });
   const st = { sec: -1, theme: L.options.board === 'white' ? 'white' : 'chalk', full: false, tab: 'transcript', tutor: null, quizDone: new Set(), answers: {} };
-  const source = L.options.source_kind === 'transcript' ? 'transcript' : 'paper';
+  const sourceKind = L.options?.source_kind;
+  const source = sourceKind === 'transcript' ? 'transcript' : sourceKind === 'text' ? 'source text' : 'paper';
   const audio = new Audio(); audio.preload = 'auto';
   const clip = sample ? null : lessonClip(L, audio, () => st.sec, settings.video);
   let recorder;
@@ -563,7 +564,7 @@ function player(L, mediaRoot, settings = {}) {
   view.replaceChildren(h('div', { class: 'player' },
     h('aside', { class: 'card' }, sample ? h('div', { class: 'eyebrow' }, 'Sample lesson') : null,
       h('h2', {}, 'Lesson plan'), h('div', { class: 'muted' }, L.title),
-      !sample ? h('div', { class: 'eyebrow' }, source === 'transcript' ? 'Source: Audio transcript' : 'Source: PDF') : null,
+      !sample ? h('div', { class: 'eyebrow' }, 'Source: ' + ({ transcript: 'Audio transcript', text: 'Submitted text' }[sourceKind] || 'PDF')) : null,
       h('div', { class: 'eyebrow' }, 'You will be able to'), h('ul', { style: 'margin:0;padding-left:18px;font-size:14px' }, L.plan.objectives.map((o) => h('li', {}, o))),
       h('div', { class: 'eyebrow' }, 'Sections'), outline, sample
         ? h('a', { href: `${SAMPLE_ROOT}/source.pdf` }, 'Read the sample source PDF')
@@ -729,6 +730,61 @@ async function models(result) {
     .catch((e) => panel.append(msg(e.message)));
 }
 
+// ------------------------------------------------------------------ MCP review
+async function submissions(id) {
+  const hash = location.hash, path = '/mcp-submissions';
+  const kind = (source) => ({ arxiv: 'arXiv', pdf: 'PDF upload', text: 'Source text' })[source];
+  const panel = h('div', { class: 'narrow mcp-review' }, h('h1', {}, 'MCP submissions'));
+  view.replaceChildren(panel);
+  if (!id) {
+    const pending = await api(path);
+    if (location.hash !== hash) return;
+    panel.append(h('p', { class: 'muted' }, 'Agents can submit sources, but only you can start a lesson.'),
+      h('div', { class: 'row' }, h('button', { onclick: route }, 'Refresh submissions')),
+      h('div', { class: 'card list' }, pending.length ? pending.map((item) => h('div', { class: 'item' },
+        h('div', { class: 'grow' }, h('strong', {}, item.title),
+          h('div', { class: 'muted' }, `${kind(item.source_kind)} · ${item.client_id}`)),
+        h('a', { href: '#/submissions/' + item.id, 'aria-label': 'Review ' + item.title }, 'Review submission')))
+        : h('div', { class: 'muted' }, 'No submissions waiting for approval.')));
+    return;
+  }
+  const apiPath = path + '/' + encodeURIComponent(id);
+  const item = await api(apiPath);
+  if (location.hash !== hash) return;
+  const note = h('div');
+  async function decide(action) {
+    approve.disabled = reject.disabled = true;
+    try {
+      const result = await api(apiPath + '/' + action, {
+        method: 'POST', json: action === 'approve' ? { route_revision: item.route_revision } : {},
+      });
+      if (location.hash !== hash) return;
+      if (result.lesson_id) location.hash = '#/lesson/' + result.lesson_id;
+      else content.replaceChildren(h('h2', {}, item.title), msg('Submission rejected. No lesson was generated.', true));
+    } catch (e) {
+      note.replaceChildren(msg(e.message), h('button', { onclick: route }, 'Reload submission'));
+    } finally {
+      approve.disabled = !item.route_revision;
+      reject.disabled = false;
+    }
+  }
+  const approve = h('button', { class: 'primary', disabled: !item.route_revision, onclick: () => decide('approve') }, 'Approve and generate');
+  const reject = h('button', { onclick: () => decide('reject') }, 'Reject submission');
+  const content = h('div', { class: 'card' },
+    h('h2', {}, item.title),
+    h('div', { class: 'muted' }, `Submitted by ${item.client_id} · ${kind(item.source_kind)} · ${item.source_ref}`),
+    h('div', {}, `Audience: ${{ undergrad: 'Undergraduate', beginner: 'Beginner', researcher: 'Researcher', expert: 'Expert' }[item.audience]} · Length: ${item.length}`),
+    h('label', {}, 'Validated source text', h('textarea', { class: 'source-text', readOnly: true, value: item.source_text })),
+    h('h2', {}, 'Lesson models'),
+    item.routing_error ? msg(item.routing_error) : h('ul', {},
+      item.routes.map((r) => h('li', {}, `${r.component}: ${[PROVIDER_LABELS[r.provider] || r.provider,
+        r.model, billingLabels[r.billing]].filter(Boolean).join(' · ')}`))),
+    item.routing_error ? h('a', { href: '#/models' }, 'Configure lesson models') : null,
+    h('p', { class: 'muted' }, 'Approval starts generation. Configured providers may receive the source text and charge for the lesson. You can review the generated plan before narration.'),
+    h('div', { class: 'row' }, approve, reject), note);
+  panel.append(h('div', {}, h('a', { href: '#/submissions' }, 'Back to submissions')), content);
+}
+
 // ------------------------------------------------------------------ router
 function route() {
   if (cleanup) { cleanup(); cleanup = null; }
@@ -736,9 +792,10 @@ function route() {
   const result = parts[0] === 'models' && Object.hasOwn(CONNECTION_RESULTS, parts[2]) ? CONNECTION_RESULTS[parts[2]] : null;
   if (parts[0] === 'models' && parts.length > 1) history.replaceState(null, '', '/#/models');
   document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav ===
-    (['models', 'transcribe'].includes(parts[0]) ? parts[0] : 'home')));
+    (['models', 'transcribe', 'submissions'].includes(parts[0]) ? parts[0] : 'home')));
   const run = parts[0] === 'lesson' && parts[1] ? lesson(parts[1], parts[2])
-    : parts[0] === 'sample' ? sampleLesson() : parts[0] === 'models' ? models(result) : home();
+    : parts[0] === 'sample' ? sampleLesson() : parts[0] === 'models' ? models(result)
+    : parts[0] === 'submissions' ? submissions(parts[1]) : home();
   Promise.resolve(run).catch((e) => view.replaceChildren(h('div', { class: 'narrow' }, msg(e.message))));
 }
 window.addEventListener('hashchange', route);

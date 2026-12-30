@@ -37,6 +37,26 @@ CREATE TABLE IF NOT EXISTS lesson_clips (
   task_id text,
   error text
 );
+CREATE TABLE IF NOT EXISTS mcp_submissions (
+  id uuid PRIMARY KEY,
+  client_id text NOT NULL,
+  idempotency_key text NOT NULL,
+  fingerprint text NOT NULL,
+  title text NOT NULL,
+  source_kind text NOT NULL,
+  source_ref text NOT NULL,
+  source_text text,
+  audience text NOT NULL,
+  length text NOT NULL,
+  decision text NOT NULL DEFAULT 'pending',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL DEFAULT now() + interval '7 days',
+  settled_at timestamptz,
+  lesson_id uuid UNIQUE REFERENCES lessons(id) ON DELETE SET NULL,
+  UNIQUE (client_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS mcp_submissions_pending
+  ON mcp_submissions (client_id, expires_at) WHERE decision = 'pending';
 """
 
 pool: AsyncConnectionPool | None = None
@@ -47,7 +67,8 @@ async def init():
     url = os.environ.get("DATABASE_URL", "postgresql://lesson:lesson@localhost:5432/lesson")
     pool = AsyncConnectionPool(url, open=False, kwargs={"row_factory": dict_row, "autocommit": True})
     await pool.open(wait=True, timeout=60)
-    async with pool.connection() as c:
+    async with pool.connection() as c, c.transaction():
+        await c.execute("SELECT pg_advisory_xact_lock(hashtextextended('learning-tutor-schema', 0))")
         await c.execute(SCHEMA)
 
 

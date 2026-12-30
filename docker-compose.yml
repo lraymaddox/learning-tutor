@@ -29,6 +29,24 @@ services:
       timeout: 3s
       retries: 20
     restart: unless-stopped
+  mcp:
+    profiles: [mcp]
+    build: .
+    user: "${MCP_UID:-1000}:${MCP_GID:-1000}"
+    command: ["uvicorn", "app.mcp_server:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--no-proxy-headers", "--limit-concurrency", "16"]
+    ports:
+      - "127.0.0.1:8081:8001"
+    environment:
+      DATABASE_URL: postgresql://lesson:lesson@db:5432/lesson
+      MCP_PUBLIC_ORIGIN: ${MCP_PUBLIC_ORIGIN:-}
+      MCP_CLIENTS_FILE: /run/mcp-secrets/clients.json
+    volumes:
+      - ./.mcp-secrets:/run/mcp-secrets:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
 volumes:
   lesson-data:
   lesson-db:

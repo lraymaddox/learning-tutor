@@ -56,6 +56,71 @@ Keys can also be set in a `.env` file next to `docker-compose.yml` (see
 separately from API-key settings in `/data/connections/credentials.json` inside
 the app container. The file is owner-only. Treat backups of the volume as secrets.
 
+## Remote MCP intake (opt-in)
+
+Expose only the separate MCP service, not the local Learning Tutor app.
+This integration uses Streamable HTTP with JSON responses. Use an MCP client
+that accepts a configured `Authorization: Bearer <token>` header. OAuth-only
+client setup and remote lesson access are not supported.
+
+1. Choose a hostname for MCP and set `MCP_PUBLIC_ORIGIN` to its HTTPS origin,
+   without a trailing slash. Create `.mcp-secrets/clients.json` with owner-only
+   permissions. Map each stable client name to the lowercase SHA-256 hex digest
+   of its own randomly generated token. Use at least 32 bytes of randomness
+   encoded as unpadded base64url. Give the token to its client through that
+   client's secret store. Do not put tokens in the JSON file, URLs, or logs.
+2. Run `MCP_UID=$(id -u) MCP_GID=$(id -g) docker compose --profile mcp up --build`
+   as the owner of the credential file. The extra service listens on
+   `127.0.0.1:8081`. In your HTTPS ingress, forward **only** `/mcp` to that
+   port, preserve the external `Host` and `Authorization` headers, and keep TLS
+   verification enabled in clients. Limit bodies to 12 MiB at ingress and
+   disable logging of authorization headers and request bodies. Do not
+   forward the app at port 8080 or PostgreSQL. For example, use a dedicated
+   Caddy site block:
+
+   ```caddyfile
+   mcp.example.org {
+       handle /mcp {
+           request_body {
+               max_size 12582912
+           }
+           reverse_proxy 127.0.0.1:8081
+       }
+       handle {
+           respond 404
+       }
+   }
+   ```
+
+3. Point the client at `https://mcp.example.org/mcp`. After it connects and
+   discovers tools, call `submit_lesson` with a stable `idempotency_key` for
+   that request, and exactly one `source` object:
+
+   | `source.kind` | Other `source` fields |
+   | --- | --- |
+   | `arxiv` | `reference`: arXiv ID or `https://arxiv.org/abs/…` or `/pdf/…` link |
+   | `pdf` | `filename`, `content_base64`: display name and base64-encoded PDF bytes (up to 8 MiB decoded) |
+   | `text` | `text`: source text (up to 400,000 characters) |
+
+   Optional `title`, `audience` and `length` are top-level fields. Audience
+   accepts `beginner`, `undergrad`, `researcher`, or `expert`; length accepts
+   `short`, `standard`, or `deep`. The defaults are `undergrad` and `standard`.
+   The tool returns `submission_id` and `status`; call `get_submission_status`
+   with that ID. On `busy`, wait and retry; reuse the same key with the same
+   arguments if delivery was uncertain.
+4. In the local app, select **MCP submissions**. Review the source and
+   provider choices. Select **Approve and generate** to start generation
+   (provider charges may apply) or **Reject submission** to discard the source.
+   Unreviewed submissions expire after seven days. The generated lesson still
+   has the usual editable plan review. MCP lessons use source text; remote PDF
+   uploads do not retain the original file or its figures.
+
+To revoke a client, remove its entry from `clients.json`. To rotate a
+credential, replace its digest under the same client name and update the
+client's secret. Replace the file atomically; the daemon rereads it before each
+request. To turn off remote intake, remove the HTTPS route and run
+`docker compose --profile mcp stop mcp`. The local app keeps working.
+
 ## Provider accounts and billing
 
 | Models choice | Used for | Usage or charges |
@@ -147,9 +212,11 @@ with a second provider on each component.
 
 ## Tests
 
-Install FFmpeg for the media tests. The Docker image includes it.
+Install FFmpeg for media tests and use Linux with `libseccomp.so.2` for the
+isolated PDF parser tests. The Docker image includes both dependencies.
 Set `TEST_CLIP_DATABASE_URL` to a disposable PostgreSQL database to also run the
 clip concurrency, restart, retry, and deletion integration test.
+Set `TEST_MCP_DATABASE_URL` to run the MCP HTTPS and approval integration tests.
 
 ```bash
 pip install -r requirements.txt && python -m pytest tests -q
