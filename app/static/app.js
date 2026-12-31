@@ -296,8 +296,11 @@ async function lesson(id, sub) {
   if (location.hash !== initialHash) return;
   if (L.status === 'ready') {
     if (sub === 'report') return report(L);
+    const overview = '#/lesson/' + id;
+    const chapter = chapterIndex(sub, L.sections.length);
+    if (chapter < 0) return lessonOverview(L, overview);
     const settings = await api('/settings').catch(() => ({ components: {} }));
-    if (location.hash === initialHash) player(L, null, settings.components);
+    if (location.hash === initialHash) player(L, overview, chapter, null, settings.components);
     return;
   }
   if (L.status === 'awaiting_review') return planReview(L);
@@ -331,11 +334,56 @@ async function lesson(id, sub) {
 }
 
 const SAMPLE_ROOT = '/static/sample';
-async function sampleLesson() {
+async function sampleLesson(sub) {
+  const initialHash = location.hash, overview = '#/sample';
   const response = await fetch(`${SAMPLE_ROOT}/lesson.json`);
   if (!response.ok) throw new Error('The sample lesson could not be loaded.');
   const sample = await response.json();
-  if (location.hash === '#/sample') player(sample, SAMPLE_ROOT);
+  if (location.hash !== initialHash) return;
+  const chapter = chapterIndex(sub, sample.sections.length);
+  if (chapter < 0) lessonOverview(sample, overview);
+  else player(sample, overview, chapter, SAMPLE_ROOT);
+}
+
+function chapterIndex(route, count) {
+  const chapter = /^chapter-([1-9]\d*)$/.exec(route)?.[1];
+  return chapter && Number(chapter) <= count ? Number(chapter) - 1 : -1;
+}
+
+function chapterTimeline(sections) {
+  let total = 0;
+  const offsets = sections.map(({ audio }) => {
+    const start = total;
+    total += audio.duration;
+    return start;
+  });
+  return { offsets, total };
+}
+
+function chapterPosition(offsets, total, time) {
+  time = Math.max(0, Math.min(total, time));
+  const index = offsets.findLastIndex((start) => start <= time);
+  return { index, local: time - offsets[index] };
+}
+
+function chapterEnding(index, count, quizDue) {
+  const hasNext = index + 1 < count;
+  if (quizDue && (index !== 0 || !hasNext)) return 'quiz';
+  return hasNext ? 'advance' : 'stop';
+}
+
+function lessonOverview(L, overview) {
+  const { offsets, total } = chapterTimeline(L.sections);
+  const count = L.sections.length;
+  view.replaceChildren(h('div', { class: 'narrow' },
+    h('h1', {}, L.title || 'Lesson overview'),
+    h('div', { class: 'card' }, h('h2', {}, 'Learning objectives'),
+      h('ul', {}, L.plan.objectives.map((objective) => h('li', {}, objective)))),
+    h('div', { class: 'card' }, h('h2', {}, 'Choose a chapter'),
+      h('div', { class: 'muted' }, `${count} ${count === 1 ? 'chapter' : 'chapters'} · ${fmt(total)} total`),
+      h('ol', { class: 'chapter-list' }, L.sections.map((section, index) => h('li', {},
+        h('a', { href: `${overview}/chapter-${index + 1}` },
+          h('span', {}, `${index + 1}. ${section.title}`), h('span', { class: 't' }, fmt(offsets[index])))))))));
 }
 
 function planReview(L) {
@@ -396,14 +444,38 @@ function makeBoard(svg, cues, theme) {
   };
 }
 
+function timedFigure(className, assetUrl) {
+  const visual = h('div', { class: 'illustration-visual' });
+  const caption = h('figcaption', { class: 'muted' });
+  const element = h('figure', { class: className, hidden: true }, visual, caption);
+  let active, fallback;
+  return {
+    element,
+    show(next, placeholder = '') {
+      if (next === active && placeholder === fallback) return;
+      active = next;
+      fallback = placeholder;
+      if (!next) {
+        visual.textContent = placeholder;
+        caption.textContent = '';
+        return;
+      }
+      const image = h('img', { alt: next.alt });
+      image.onerror = () => { if (active === next) visual.textContent = 'Illustration unavailable'; };
+      image.src = assetUrl('images', next.file);
+      visual.replaceChildren(image);
+      caption.textContent = next.kind === 'source' ? `Source PDF · page ${next.page}` : 'AI-generated illustration';
+    },
+  };
+}
+
 // ------------------------------------------------------------------ player
-function player(L, mediaRoot, settings = {}) {
+function player(L, overview, initialChapter, mediaRoot, settings = {}) {
   const sample = !!mediaRoot;
   const assetUrl = (kind, file) => sample ? `${mediaRoot}/${encodeURIComponent(file)}`
     : `/api/lessons/${L.id}/${kind}/${encodeURIComponent(file)}`;
   const secs = L.sections;
-  const offsets = []; let total = 0;
-  secs.forEach((x) => { offsets.push(total); total += x.audio.duration; });
+  const { offsets, total } = chapterTimeline(secs);
   secs.forEach((x) => { let w = 0; x.sentences.forEach((sn) => { sn.start = (x.audio.words[w] || { s: x.audio.duration }).s; w += sn.text.split(/\s+/).length; }); });
   const st = { sec: -1, theme: L.options.board === 'white' ? 'white' : 'chalk', full: false, tab: 'transcript', tutor: null, quizDone: new Set(), answers: {} };
   const sourceKind = L.options?.source_kind;
@@ -411,40 +483,48 @@ function player(L, mediaRoot, settings = {}) {
   const audio = new Audio(); audio.preload = 'auto';
   const clip = sample ? null : lessonClip(L, audio, () => st.sec, settings.video);
   let recorder;
-  let paint = () => {}, raf = 0, pendingSeek = null;
+  let paint = () => {}, raf = 0, pendingSeek = null, playOnLoad = false;
 
   const svg = s('svg', { viewBox: '0 0 800 520', role: 'img', 'aria-label': 'Lesson board' });
-  const wrap = h('div', { class: 'boardwrap' }); wrap.append(svg);
-  const visual = h('div', { class: 'illustration-visual' });
-  const caption = h('figcaption', { class: 'muted' });
-  const figure = h('figure', { class: 'illustration', hidden: true }, visual, caption);
-  const boardMedia = h('div', { class: 'board-media' }, wrap, figure);
-  let activeImage;
+  const sideFigure = timedFigure('illustration', assetUrl);
+  const boardFigure = timedFigure('illustration board-art', assetUrl);
+  const wrap = h('div', { class: 'boardwrap' }, svg, boardFigure.element);
+  const boardMedia = h('div', { class: 'board-media' }, wrap, sideFigure.element);
+  let images = [], sourceImages = [], generatedImages = [];
   const title = h('h1', {});
-  const playBtn = h('button', { class: 'play', onclick: () => (audio.paused ? audio.play() : audio.pause()) });
+  const isPlaying = () => pendingSeek !== null ? playOnLoad : !audio.paused;
+  const playBtn = h('button', { class: 'play', onclick: () => {
+    if (pendingSeek !== null) { playOnLoad = !playOnLoad; renderPlay(); }
+    else if (audio.paused) playAudio();
+    else audio.pause();
+  } });
   const clock = h('div', { style: 'font-variant-numeric:tabular-nums;font-size:14px' });
   const scrub = h('input', { type: 'range', min: 0, max: total, step: 0.05, value: 0, 'aria-label': 'Seek narration', oninput: () => seek(Number(scrub.value)) });
+  const chapterButtons = secs.map((section, index) => {
+    const label = `${index + 1}. ${section.title} · ${fmt(offsets[index])}`;
+    return h('button', { type: 'button', title: label, 'aria-label': label, onclick: () => seek(offsets[index]) }, String(index + 1));
+  });
+  chapterButtons.forEach((button, index) => { button.style.flexGrow = secs[index].audio.duration; });
+  const markers = h('div', { class: 'chapter-markers', role: 'group', 'aria-label': 'Jump to chapter' }, chapterButtons);
+  const timeline = h('div', { class: 'chapter-timeline' }, markers, scrub);
   const speed = h('select', { 'aria-label': 'Playback speed', onchange: () => { audio.playbackRate = Number(speed.value); } },
     [0.75, 1, 1.25, 1.5].map((v) => h('option', { value: v, selected: v === 1 }, v + '×')));
-  const outline = h('div', {}), pane = h('div', { class: 'pane' }), warn = h('div', {}), imageNotice = h('div', {});
+  const outlineButtons = secs.map((section, index) => h('button', { class: 'navbtn', onclick: () => seek(offsets[index]) },
+    h('span', { class: 'n' }, String(index + 1)), h('span', { class: 'grow' }, section.title), h('span', { class: 't' }, fmt(offsets[index]))));
+  const outline = h('div', {}, outlineButtons), pane = h('div', { class: 'pane' }), warn = h('div', {}), imageNotice = h('div', {});
   const seg = (label, opts) => h('div', { class: 'seg', role: 'group', 'aria-label': label }, opts.map(([text, on, fn]) => h('button', { 'aria-pressed': String(on()), onclick: (e) => { fn(); [...e.target.parentNode.children].forEach((b, i) => b.setAttribute('aria-pressed', String(opts[i][1]()))); } }, text)));
   const tabs = h('div', { class: 'tabs', role: 'tablist' }, (sample ? ['transcript'] : ['transcript', 'quiz', 'ask']).map((t) => h('button', { role: 'tab', 'data-tab': t, onclick: () => setTab(t) }, t === 'ask' ? 'Ask' : t[0].toUpperCase() + t.slice(1))));
 
   const now = () => (st.sec < 0 ? 0 : offsets[st.sec] + (pendingSeek ?? audio.currentTime));
   function renderImage(local) {
-    if (figure.hidden) return;
-    const next = secs[st.sec].images.findLast((image) => image.t <= local);
-    if (next === activeImage) return;
-    activeImage = next;
-    if (!next) {
-      visual.replaceChildren(h('div', { class: 'eyebrow' }, 'Illustration appears during narration'));
-      caption.textContent = '';
-      return;
-    }
-    const image = h('img', { alt: next.alt, src: assetUrl('images', next.file) });
-    image.onerror = () => { if (activeImage === next) visual.replaceChildren('Illustration unavailable'); };
-    visual.replaceChildren(image);
-    caption.textContent = next.kind === 'source' ? `Source PDF · page ${next.page}` : 'AI-generated illustration';
+    const atTime = (image) => image.t <= local;
+    const side = st.full ? images : sourceImages;
+    sideFigure.element.hidden = !side.length;
+    sideFigure.show(side.findLast(atTime), side.length ? 'Illustration appears during narration' : '');
+    boardFigure.element.hidden = st.full || !generatedImages.length;
+    if (!boardFigure.element.hidden && !st.tutor) {
+      boardFigure.show(generatedImages.findLast(atTime), 'Illustration appears during narration');
+    } else boardFigure.show(undefined);
   }
   function rebuildBoard() {
     wrap.className = 'boardwrap' + (st.theme === 'white' ? ' white' : '');
@@ -452,36 +532,63 @@ function player(L, mediaRoot, settings = {}) {
     st.tutorAt = performance.now();
   }
   function loadSection(i, at, autoplay) {
-    st.sec = i; st.tutor = null; pendingSeek = at;
-    audio.onloadedmetadata = () => { audio.currentTime = pendingSeek ?? at; pendingSeek = null; audio.playbackRate = Number(speed.value); if (autoplay) audio.play(); };
+    st.sec = i; st.tutor = null; pendingSeek = at; playOnLoad = autoplay;
     audio.src = assetUrl('audio', secs[i].audio.file);
+    const chapterRoute = `${overview}/chapter-${i + 1}`;
+    if (location.hash !== chapterRoute) history.replaceState(null, '', chapterRoute);
     title.textContent = (i + 1) + '. ' + secs[i].title;
-    figure.hidden = !secs[i].images?.length;
-    activeImage = null;
-    rebuildBoard(); renderOutline(); renderPane(); renderWarn(); clip?.render();
+    for (const buttons of [chapterButtons, outlineButtons]) {
+      buttons.forEach((button, index) => button.setAttribute('aria-current', index === i ? 'step' : 'false'));
+    }
+    images = secs[i].images ?? [];
+    sourceImages = images.filter((image) => image.kind === 'source');
+    generatedImages = images.filter((image) => image.kind === 'generated');
+    rebuildBoard(); renderPane(); renderWarn(); renderPlay(); clip?.render();
   }
   function seek(t) {
-    t = Math.max(0, Math.min(total - 0.05, t));
-    let i = secs.length - 1; while (i > 0 && offsets[i] > t) i--;
-    if (i !== st.sec) loadSection(i, t - offsets[i], !audio.paused);
+    const { index, local } = chapterPosition(offsets, total, t);
+    if (index !== st.sec) loadSection(index, local, isPlaying());
     else {
-      if (pendingSeek !== null) pendingSeek = t - offsets[i];
-      else audio.currentTime = t - offsets[i];
+      if (pendingSeek !== null) pendingSeek = local;
+      else audio.currentTime = Math.min(local, audio.duration);
       if (st.tutor) { st.tutor = null; rebuildBoard(); }
     }
     frame(true);
   }
   audio.onended = () => {
     const due = L.quiz.some((q) => q.after_section === st.sec) && !st.quizDone.has(st.sec);
-    if (due) { st.quizDone.add(st.sec); st.quizFor = st.sec; setTab('quiz'); return; }
-    if (st.sec + 1 < secs.length) loadSection(st.sec + 1, 0, true);
+    const ending = chapterEnding(st.sec, secs.length, due);
+    if (ending === 'quiz') { st.quizDone.add(st.sec); setTab('quiz'); }
+    else if (ending === 'advance') loadSection(st.sec + 1, 0, true);
+    renderPlay();
   };
+  function renderPlay() {
+    playBtn.setAttribute('aria-label', isPlaying() ? 'Pause narration' : 'Play narration');
+    playBtn.textContent = isPlaying() ? '❚❚' : '▶';
+  }
+  function playAudio() {
+    audio.play().catch((error) => {
+      if (error.name !== 'AbortError') warn.replaceChildren(msg('Narration could not start. Try Play again.'));
+      renderPlay();
+    });
+  }
   audio.onplay = audio.onpause = () => {
     if (!audio.paused) clip?.pause();
-    playBtn.setAttribute('aria-label', audio.paused ? 'Play narration' : 'Pause narration');
-    playBtn.textContent = audio.paused ? '▶' : '❚❚';
+    renderPlay();
   };
-  audio.onerror = () => warn.replaceChildren(msg('The audio for this section could not be loaded.'));
+  audio.onloadedmetadata = () => {
+    if (pendingSeek === null) return;
+    audio.currentTime = Math.min(pendingSeek, audio.duration);
+    pendingSeek = null;
+    audio.playbackRate = Number(speed.value);
+    if (playOnLoad) playAudio();
+    renderPlay();
+  };
+  audio.onerror = () => {
+    pendingSeek = null;
+    renderPlay();
+    warn.replaceChildren(msg('The audio for this chapter could not be loaded.'));
+  };
 
   let lastLine = -1;
   function frame(force) {
@@ -502,10 +609,6 @@ function player(L, mediaRoot, settings = {}) {
   }
   function loop() { frame(false); raf = requestAnimationFrame(loop); }
 
-  function renderOutline() {
-    outline.replaceChildren(...secs.map((x, i) => h('button', { class: 'navbtn' + (i === st.sec ? ' on' : ''), onclick: () => seek(offsets[i]) },
-      h('span', { class: 'n' }, String(i + 1)), h('span', { class: 'grow' }, x.title), h('span', { class: 't' }, fmt(offsets[i])))));
-  }
   function renderWarn() {
     const current = L.flags.filter((f) => f.section === st.sec || f.section == null);
     const fl = current.filter((f) => f.gate !== 'media');
@@ -522,9 +625,8 @@ function player(L, mediaRoot, settings = {}) {
       pane.replaceChildren(...secs[st.sec].sentences.map((sn) => h('button', { class: 'line', onclick: () => seek(offsets[st.sec] + sn.start) },
         h('span', { class: 't' }, fmt(offsets[st.sec] + sn.start)), h('span', {}, sn.text))));
     } else if (st.tab === 'quiz') {
-      const of = st.quizFor ?? st.sec;
-      const qs = L.quiz.map((q, i) => ({ q, i })).filter((x) => x.q.after_section === of);
-      pane.replaceChildren(h('div', { class: 'eyebrow' }, 'Check-in after section ' + (of + 1)),
+      const qs = L.quiz.map((q, i) => ({ q, i })).filter((x) => x.q.after_section === st.sec);
+      pane.replaceChildren(h('div', { class: 'eyebrow' }, 'Check-in after chapter ' + (st.sec + 1)),
         ...(qs.length ? qs.map(({ q, i }) => {
           const picked = st.answers[i];
           return h('div', { style: 'display:flex;flex-direction:column;gap:8px' }, h('strong', {}, q.question),
@@ -532,8 +634,12 @@ function player(L, mediaRoot, settings = {}) {
             q.options.map((o, k) => h('button', { class: 'opt' + (picked == null ? '' : k === q.correct ? ' right' : k === picked ? ' wrong' : ''),
               onclick: () => { st.answers[i] = k; renderPane(); } }, o)),
             picked != null ? h('div', { class: 'bubble' }, (picked === q.correct ? 'Correct. ' : 'Not quite. ') + q.explain) : null);
-        }) : [h('div', { class: 'muted' }, 'No questions for this section.')]),
-        st.sec + 1 < secs.length && audio.ended ? h('button', { class: 'primary', onclick: () => { st.quizFor = null; st.tab = 'transcript'; loadSection(st.sec + 1, 0, true); } }, 'Continue the lesson') : null);
+        }) : [h('div', { class: 'muted' }, 'No questions for this chapter.')]));
+      if (st.sec + 1 < secs.length && audio.ended) {
+        pane.append(h('button', { class: 'primary', onclick: () => {
+          st.tab = 'transcript'; loadSection(st.sec + 1, 0, true);
+        } }, 'Continue the lesson'));
+      }
     } else {
       const thread = h('div', { style: 'display:flex;flex-direction:column;gap:10px' });
       const q = h('textarea', { rows: 3, placeholder: 'Pauses the lesson while you ask' });
@@ -566,17 +672,18 @@ function player(L, mediaRoot, settings = {}) {
       h('h2', {}, 'Lesson plan'), h('div', { class: 'muted' }, L.title),
       !sample ? h('div', { class: 'eyebrow' }, 'Source: ' + ({ transcript: 'Audio transcript', text: 'Submitted text' }[sourceKind] || 'PDF')) : null,
       h('div', { class: 'eyebrow' }, 'You will be able to'), h('ul', { style: 'margin:0;padding-left:18px;font-size:14px' }, L.plan.objectives.map((o) => h('li', {}, o))),
-      h('div', { class: 'eyebrow' }, 'Sections'), outline, sample
+      h('a', { href: overview }, 'Lesson overview'),
+      h('div', { class: 'eyebrow' }, 'Chapters'), outline, sample
         ? h('a', { href: `${SAMPLE_ROOT}/source.pdf` }, 'Read the sample source PDF')
         : h('a', { href: '#/lesson/' + L.id + '/report' }, 'Eval report')),
     h('section', {},
       h('div', { class: 'row', style: 'justify-content:space-between' }, title, h('div', { class: 'row' },
         seg('Board surface', [['Chalkboard', () => st.theme === 'chalk', () => { st.theme = 'chalk'; rebuildBoard(); }], ['Whiteboard', () => st.theme === 'white', () => { st.theme = 'white'; rebuildBoard(); }]]),
         seg('Board mode', [['Draw along', () => !st.full, () => { st.full = false; }], ['Full board', () => st.full, () => { st.full = true; }]]))),
-      boardMedia, h('div', { class: 'bar' }, playBtn, clock, scrub, speed), clip?.panel, imageNotice, warn),
+      boardMedia, h('div', { class: 'bar' }, playBtn, clock, timeline, speed), clip?.panel, imageNotice, warn),
     h('aside', { class: 'card side' }, tabs, pane)));
-  loadSection(0, 0, false); audio.onpause(); loop();
-  cleanup = () => { recorder?.dispose(); clip?.dispose(); cancelAnimationFrame(raf); audio.pause(); audio.src = ''; };
+  loadSection(initialChapter, 0, false); loop();
+  cleanup = () => { recorder?.dispose(); clip?.dispose(); cancelAnimationFrame(raf); audio.onloadedmetadata = null; audio.pause(); audio.removeAttribute('src'); audio.load(); };
 }
 
 // ------------------------------------------------------------------ report
@@ -794,7 +901,7 @@ function route() {
   document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav ===
     (['models', 'transcribe', 'submissions'].includes(parts[0]) ? parts[0] : 'home')));
   const run = parts[0] === 'lesson' && parts[1] ? lesson(parts[1], parts[2])
-    : parts[0] === 'sample' ? sampleLesson() : parts[0] === 'models' ? models(result)
+    : parts[0] === 'sample' ? sampleLesson(parts[1]) : parts[0] === 'models' ? models(result)
     : parts[0] === 'submissions' ? submissions(parts[1]) : home();
   Promise.resolve(run).catch((e) => view.replaceChildren(h('div', { class: 'narrow' }, msg(e.message))));
 }

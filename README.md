@@ -26,9 +26,12 @@ original source PDF figure and an AI-generated illustration. It needs no keys.
    and review the transcript before generating. Pick audience,
    length and board, and generate. If "review the plan" is ticked you edit and
    approve the plan before narration is written.
-3. Open the lesson to play it. **Eval report** (left panel) shows the four
+3. Open the lesson overview and choose a chapter. Use the numbered timeline
+   markers to jump between chapters. Chapter 1 plays into chapter 2; later quiz
+   check-ins can pause playback. **Eval report** (left panel) shows the four
    gates and per-component usage.
 
+During **Draw Along**, generated art appears on the board at its narration cue.
 Embedded PDF images can appear next to the board with their source page.
 Turn on **Generate AI illustrations** for a lesson to request up to three
 images from the selected provider. OpenAI is the default. If generation is
